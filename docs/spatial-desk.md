@@ -39,7 +39,8 @@ These are the defaults: **K** while arranging opens the keys panel, which change
 | Ctrl+drag | moves everything together |
 | A | centers everything where you look |
 | C / Del / M / W | curve or flatten / take out / add a monitor / add the window used last |
-| L / K | saved layouts / keys |
+| Alt+A / Alt+M | add an empty display for an app / add a virtual monitor |
+| L / K / S | saved layouts / keys / settings |
 | Double click, Esc | back to using it |
 
 Turn and tilt stop at 75 degrees, because beyond that an item is seen nearly edge on. Every
@@ -59,6 +60,16 @@ The next run puts them back.
   started from its desktop entry, and its window goes into place when it appears (within 30 s).
   The panel lists each layout's windows with their resolution and scale. Kept in
   `~/.local/state/xreal-desk/layouts/`.
+- **Empty displays (Alt+A, or close a window's app).** Closing the app in a window's display
+  (Super+W) leaves the display there, empty: black, with a rounded white outline and "Empty" in the
+  middle, at the same place, resolution and scale. Put the cursor on it and open an app (Super+B,
+  Super+Enter, or anything from Super+Space): it opens there and fills it. Alt+A adds one.
+- **Virtual monitors (Alt+M).** A display with a desktop of its own, at a resolution and scale you
+  choose, so your real monitors stay as they are. Windows open and tile on it as on any monitor,
+  with its bar.
+- **Settings (S).** Where new things go (the cursor, or where you look), the resolution and scale of
+  a window's new display and of a new virtual monitor (1920×1200 at 1.5× to start), and what closing
+  a virtual monitor does with its apps. Kept in `~/.config/xreal-desk/settings`.
 - **Resolution and scale (right click on a window).** Resolution: 720p, 1080p, 1920×1200, 1440p,
   2560×1600, 3440×1440, 4K, or free (drag its corners and sides). The window keeps its width in the
   room; its height follows the shape. Scale: a slider from 0.5× to 3× with a tick at each scale the
@@ -68,6 +79,12 @@ The next run puts them back.
 Outside arrange mode the mouse works normally. The real cursor moves across the monitors and
 windows in the space, from one item to the next across the gap between them. A window in the space
 fills its display to the edges: Hyprland holds it fullscreen there, so the bar doesn't show.
+
+**Alt+W**, from any window, closes what the cursor is on, display and all. On a window's display it
+closes the app and removes the display (Super+W would leave it empty). On a virtual monitor it closes
+its apps and the monitor; the settings can make it move the apps to your monitor instead. An app
+that asks to save first goes to your monitor rather than being lost. Del while arranging never
+closes an app: the window, or a virtual monitor's windows, go back to your monitor.
 
 ## What we set out to do
 
@@ -430,6 +447,82 @@ How:
 
 Result in the glasses (the user's words): "it works."
 
+### 9. Empty displays, virtual monitors, settings, Alt+W; the bar kept down; Alt+Q takes the keyboard (`desk/app.c`, `desk/displays.c`, `desk/hypr.c`, `desk/keys.c`)
+
+Asked for next:
+- **Two bugs:**
+  - A window's display still showed the bar until Shift+F11.
+  - Alt+Q left the keyboard in the window until the mouse moved.
+- **Placeholders:** closing an app leaves its display, empty, for the next app to fill where it is.
+- **New keys:** Alt+A adds one of those, Alt+M a virtual monitor, S opens a settings page.
+- **Defaults in the settings:** where new things go, and a default resolution and scale (1.5×).
+- **Then:** Alt+W closes the app and its display together, and the same for a virtual monitor and
+  its apps, with a setting to move those apps to a monitor instead.
+
+How:
+- **The bar.** Hyprland 0.56 hides the top layers (bar, dock) under a fullscreen window only when
+  the window's fullscreen mode changes: it marks each layer on that monitor "not above fullscreen"
+  and fades it out. A layer mapped later is put above again (`CLayerSurface::onMap`). The bar on a
+  new output often comes up just after the window went fullscreen there. So does a bar the shell
+  makes again.
+  - Seen live: XDESK-5's bar was `above_fullscreen = true` over its fullscreen window.
+  - **The fix:** displays.c asks Hyprland every second (`hyprctl repl`, Lua: `hl.get_layers()`,
+    `hl.get_windows()`) which XDESK display has a top layer above its fullscreen window.
+  - Each one's window is set maximized and then fullscreen again, in one eval, so the layers go
+    back under. A fullscreen request to the same mode changes nothing, which is why the
+    maximized step is needed.
+- **Alt+Q.** Entering arrange mode now focuses xdesk's own window as well as moving the cursor
+  there. Hyprland moves the keyboard on a warp only once the mouse moves.
+- **Empty displays.**
+  - **The same display, kept.** When a display's window closes (or is moved off it for 3 s), the
+    item stays, marked empty. Its XDESK-n output stays too, with its resolution, scale and place.
+  - **What it shows.** xdesk draws it black with a rounded white line (a shader on its surface),
+    "Empty", a hint, and the cursor, since nothing of the output is shown.
+  - **A launcher over it.** When a layer that isn't always there opens on its output (Omarchy's
+    menu from Super+Space), the output's picture is shown instead. `hyprctl layers` is read every
+    250 ms; bars, docks, wallpapers and notifications don't count.
+  - **Opening an app there.** While the cursor is on it, its monitor is focused (a warp alone
+    doesn't), so Hyprland opens new windows there. The first new window seen on its workspace
+    becomes its window and is made fullscreen.
+  - **Layouts.** An empty display is saved as an `empty` line. A window from a layout that isn't
+    found within 15 s becomes an empty display where it was, and keeps its class, so its app is
+    looked for again next run.
+- **Virtual monitors.** A `virtual` item: a headless output like a window's, but without the
+  no-gaps workspace rule and never filled. Its windows tile, with its bar. When it's taken out, or
+  the desk quits, its windows are moved to the first monitor before the output goes.
+- **Alt+W** is a global key (`close`, through the FIFO). displays.c asks each window on the output
+  to close, waits up to 1.5 s, moves any still open (one asking to save) to the first monitor, then
+  removes the output.
+- **Settings (S)** is a panel like the keys and layouts.
+  - It covers: placement (cursor or gaze), a window's display and a virtual monitor (resolution
+    chips, scale − and + through the scales that resolution divides evenly), and closing a virtual
+    monitor (close its apps or move them).
+  - New displays from W, Alt+Shift+W and Alt+A use the window shape. Alt+M uses the virtual one.
+  - Item names no longer draw over an open panel.
+- **Checked offscreen** (XDESK_TEST, a layout with a monitor, an empty display, a virtual monitor
+  and a window that doesn't exist):
+  - Both new items draw as intended.
+  - Alt+A and Alt+M add at the cursor.
+  - The settings panel's clicks are saved (`place gaze`, `window 2560 1440 1.667`,
+    `close-virtual move`), and the next Alt+A goes where the head looks, at 2560×1440.
+  - Alt+W removes an empty display and a virtual monitor.
+  - The keys panel shows the four new rows, and a layout saves `empty` and `virtual` lines.
+  - After 15 s the missing window became an empty display, its `window` line kept.
+- **Not checked yet (needs the desk in the glasses):**
+  - the bar staying down;
+  - Alt+Q's focus;
+  - an app opened on an empty display filling it;
+  - the launcher showing on one;
+  - virtual monitors in Hyprland;
+  - Alt+W closing apps.
+- **First run in the glasses:**
+  - The bar stays down, Alt+Q takes the keyboard, an emptied display fills, and Alt+W closes.
+  - Alt+A and Alt+M failed ("Hyprland wouldn't make that display", gone after about a second).
+    Cause: `hypr.c` read at most 8 outputs. Three monitors and five displays made eight, so the
+    new display was never seen and its open timed out. A window's display (W) would have failed
+    the same way.
+  - Fix: up to 32 outputs and 128 windows. Checked against a fake Hyprland socket listing ten outputs.
+
 ## Starts that didn't hold
 
 Three `desk.py --lsr` starts in a row (21:09, 21:10, 21:11) never entered host render. Scene mode 1
@@ -498,6 +591,7 @@ Learned the hard way, or read from the firmware as dangerous.
 | `tools/linux/desk/hostrender.c`, `.h` | the record's encoding and drawing; the pose stream |
 | `tools/linux/desk/app.c`, `.h` | the space: items, `Surface`, turn, tilt and roll, the space zoom, layout, menus and panels |
 | `tools/linux/desk/keys.c`, `.h` | every action's keys: defaults, yours, the ones desk.py binds |
+| `tools/linux/desk/displays.c`, `.h` | displays as headless outputs: a window's, an empty one, a virtual monitor; the bar kept under fullscreen |
 | `tools/linux/desk/apps.c`, `.h` | a saved layout's apps started from their desktop entries |
 | `tools/linux/desk/mag.c`, `.h` | the magnetometer: its offset and mounting learned from head turns; the yaw held |
 | `tools/linux/hostrender.py` | the control link, scene mode, LSR, the glasses' log, the watchdog |

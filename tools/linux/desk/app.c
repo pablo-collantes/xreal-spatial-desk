@@ -1,7 +1,11 @@
 // The spatial desk: the part of xdesk that isn't head tracking. Monitors and windows float around
 // the viewer, each mirrored from Hyprland. A window in the space gets a display of its own (see
 // displays.c): it leaves the monitors, keeps its own shape, size and scale, and is used where it
-// floats. The mouse works two ways:
+// floats. When its window closes, the display stays, empty: drawn black with a white outline, at the
+// same place, shape and scale, for the next app opened with the cursor on it to fill (its monitor is
+// focused while the cursor is there, so Hyprland opens new windows on it). A virtual monitor is a
+// display with a desktop of its own: windows open and tile on it as on any monitor. The mouse works
+// two ways:
 //
 //   use (always, but while arranging): the real cursor is on a real monitor or a window's display
 //          and works as it always does; the item shows it. At an item's edge it goes on to the
@@ -15,11 +19,17 @@
 //          brings an item closer or pushes it away, the wheel zooms (in host render the space, see
 //          scale_space), the arrows turn and tilt it, Q and E roll it (Shift: a degree at a time),
 //          0 squares it, C curves it, Del takes it out, M adds a monitor, W the window used last,
-//          Ctrl+drag moves everything, A centres everything where the viewer looks, L opens the
-//          saved layouts.
+//          Alt+A an empty display, Alt+M a virtual monitor, Ctrl+drag moves everything, A centres
+//          everything where the viewer looks, L opens the saved layouts, S the settings.
 //
-// The keys panel and the layouts panel hang in the room where they were opened (panels below), drawn
-// into a picture of their own and shown like an item.
+// From any window, Alt+W closes what the cursor is on, display and all: a window's app and its
+// display, or a virtual monitor and its apps (or, as the settings have it, its apps go to a monitor).
+//
+// The keys panel, the layouts panel and the settings hang in the room where they were opened (panels
+// below), drawn into a picture of their own and shown like an item. The settings: where new things
+// are put (at the cursor or where the viewer looks), the resolution and scale a window's new display
+// and a new virtual monitor get, and what closing a virtual monitor does with its apps; kept in
+// <config>/xreal-desk/settings.
 //
 // Every item sits on a sphere around the head, facing it: a direction (yaw right of ahead, pitch
 // above the horizon, degrees), a distance and a width (metres, along the curve if it's curved:
@@ -27,9 +37,9 @@
 // own centre, if it has been (degrees from facing the viewer). The glasses show one picture to both
 // eyes, so a nearer item doesn't look nearer to the eyes, only bigger. The layout is kept in
 // <state>/layout, with the glasses' picture size and distance for the desk, and each window's
-// shape and scale: the next run puts the windows it finds back where they were. Layouts saved by
-// name are the same lines in <state>/layouts/; opening one puts its windows back, starting the apps
-// of those not open (apps.c).
+// shape and scale: the next run puts the windows it finds back where they were (one not found in
+// time becomes an empty display). Layouts saved by name are the same lines in <state>/layouts/;
+// opening one puts its windows back, starting the apps of those not open (apps.c).
 #define _GNU_SOURCE
 #include "app.h"
 
@@ -157,7 +167,8 @@ static float clean_scale(int w, int h, float s) {
 
 // ---- the layout ----
 
-enum { OUTPUT, WINDOW };
+// A monitor mirrored, a window on a display of its own (or that display empty), a virtual monitor.
+enum { OUTPUT, WINDOW, VIRTUAL };
 
 typedef struct {
     int kind;
@@ -170,7 +181,8 @@ typedef struct {
     int curved;
     int dormant;           // a window from the layout not found (yet): kept, not shown
     uint64_t seek_until;   // looked for until then
-    // A window's own display (displays.c).
+    int empty;             // a window's display with no window: the next opened on it fills it
+    // A window's own display, or a virtual monitor's (displays.c).
     int px_w, px_h;        // its pixels
     float scale;           // asked of Hyprland
     int free_shape;        // its corners and sides change its shape (and pixels), not only its size
@@ -179,7 +191,7 @@ typedef struct {
     int home_ws;           // where its window goes back to, 0 for the first monitor's
     int sent_x, sent_y, sent_w, sent_h;
     float sent_scale;
-    uint64_t mismatch_since, opened_at, unfilled_since;
+    uint64_t mismatch_since, opened_at, unfilled_since, away_since;
     int fill_tries;        // times its window was made fullscreen again since its display opened
     int jump_in;           // the cursor onto it once it's open
     // Live.
@@ -189,6 +201,7 @@ typedef struct {
     int x, y, w, h;        // where Hyprland has it (layout pixels)
     int bar;               // the height of the bar along its top (its sides don't cross there)
     int present, reachable; // Hyprland has it; the cursor can be put on it
+    int vacant;            // a window's display without its window on it: drawn empty
     char address[24];
     char name[128];        // the monitor's model, or the window's title
     uint64_t missing_since;
@@ -204,9 +217,55 @@ static int glasses_applied, dirty;
 static uint64_t dirty_at, started_at;
 static int testing; // XDESK_TEST: offscreen, with someone's desk perhaps running: no displays, no apps
 
+// The settings (S): where new things go, a new display's pixels and scale (a window's, empty or not,
+// and a virtual monitor's), and whether closing a virtual monitor closes its apps or moves them.
+typedef struct {
+    int w, h;
+    float scale;
+} Shape;
+static int place_at_cursor = 1, close_moves_apps;
+static Shape new_window = {1920, 1200, 1.5f}, new_virtual = {1920, 1200, 1.5f};
+static char settings_path[512];
+
+static void load_settings(void) {
+    FILE *f = fopen(settings_path, "r");
+    if (!f) return;
+    char line[256], word[32];
+    Shape sh;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "place %31s", word) == 1) place_at_cursor = strcmp(word, "gaze") != 0;
+        else if (sscanf(line, "close-virtual %31s", word) == 1) close_moves_apps = !strcmp(word, "move");
+        else if (sscanf(line, "%31s %d %d %f", word, &sh.w, &sh.h, &sh.scale) == 4 && (!strcmp(word, "window") || !strcmp(word, "virtual"))) {
+            sh.w = (int)clampf((float)sh.w, 320, 7680) & ~1, sh.h = (int)clampf((float)sh.h, 240, 4320) & ~1;
+            sh.scale = clean_scale(sh.w, sh.h, clampf(sh.scale, 0.5f, 3));
+            *(word[0] == 'w' ? &new_window : &new_virtual) = sh;
+        }
+    }
+    fclose(f);
+}
+
+static void save_settings(void) {
+    char dir[512], tmp[600];
+    snprintf(dir, sizeof dir, "%s", settings_path);
+    char *slash = strrchr(dir, '/');
+    if (slash) *slash = 0, mkdir(dir, 0755);
+    snprintf(tmp, sizeof tmp, "%s.tmp", settings_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "# xdesk settings (the S panel while arranging)\n"
+               "place %s\nwindow %d %d %.4g\nvirtual %d %d %.4g\nclose-virtual %s\n",
+            place_at_cursor ? "cursor" : "gaze", new_window.w, new_window.h, new_window.scale, new_virtual.w, new_virtual.h, new_virtual.scale,
+            close_moves_apps ? "move" : "apps");
+    fclose(f);
+    rename(tmp, settings_path);
+}
+
+/** A display of its own (a window's, empty or not, or a virtual monitor), its pixels and scale ours. */
+static int has_display(const Item *it) { return it->kind != OUTPUT; }
+
 static float aspect_of(const Item *it) {
     if (it->shape > 0) return it->shape;
-    if (it->kind == WINDOW && it->px_w > 0 && it->px_h > 0) return (float)it->px_w / (float)it->px_h;
+    if (has_display(it) && it->px_w > 0 && it->px_h > 0) return (float)it->px_w / (float)it->px_h;
     if (it->tex_w > 0 && it->tex_h > 0) return (float)it->tex_w / (float)it->tex_h;
     if (it->w > 0 && it->h > 0) return (float)it->w / (float)it->h;
     return 16.0f / 9.0f;
@@ -329,13 +388,18 @@ static void sanitize(char *s) {
 /** The items and the zoom, as the layout file has them. */
 static void write_items(FILE *f) {
     fprintf(f, "# xdesk layout (degrees, metres). output: name yaw pitch width distance curved turn tilt roll\n"
-               "# window: stableID class title yaw pitch width distance curved pixels-wide pixels-high scale free-shape turn tilt roll\n");
+               "# window: stableID class title yaw pitch width distance curved pixels-wide pixels-high scale free-shape turn tilt roll\n"
+               "# empty (a window's display, empty) and virtual (a virtual monitor): as a window, from yaw on\n");
     if (space_zoom != 1) fprintf(f, "zoom %.4f\n", space_zoom);
     for (int i = 0; i < item_count; i++) {
         Item *it = &items[i];
         if (it->kind == OUTPUT) {
             fprintf(f, "output %s %.2f %.2f %.3f %.3f %d %.1f %.1f %.1f\n", it->key, it->yaw, it->pitch, it->width, it->distance, it->curved,
                     it->turn, it->tilt, it->roll);
+        } else if (it->kind == VIRTUAL || (it->empty && !it->cls[0])) {
+            // An empty one that came from a window not found keeps its class: its app is looked for next time.
+            fprintf(f, "%s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f\n", it->kind == VIRTUAL ? "virtual" : "empty", it->yaw, it->pitch,
+                    it->width, it->distance, it->curved, it->px_w, it->px_h, it->scale, it->free_shape, it->turn, it->tilt, it->roll);
         } else {
             fprintf(f, "window %s %s %s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f\n", it->key, it->cls[0] ? it->cls : "-",
                     it->title[0] ? it->title : "-", it->yaw, it->pitch, it->width, it->distance, it->curved, it->px_w, it->px_h,
@@ -368,18 +432,21 @@ static Item *add_item(int kind, const char *key, const char *cls) {
     snprintf(it->cls, sizeof it->cls, "%s", cls ? cls : "");
     it->distance = DEFAULT_DISTANCE;
     it->width = width_for(0, 50 / DEG, DEFAULT_DISTANCE);
-    it->px_w = DISPLAY_W, it->px_h = DISPLAY_H, it->scale = 1;
+    const Shape *shape = kind == VIRTUAL ? &new_virtual : &new_window;
+    it->px_w = shape->w, it->px_h = shape->h, it->scale = clean_scale(shape->w, shape->h, shape->scale);
     // A monitor is mirrored from the start; a window once it has its display.
     if (kind == OUTPUT) it->cap = capture_output(key);
     return it;
 }
 
 static void forget_index(int i);
-static void close_display(Item *it);
+static void close_display(Item *it, int close_apps);
+static const char *kt(Action a);
 
-static void remove_item(int i) {
+/** Item [i] out of the space; its display's windows asked to close first if [close_apps]. */
+static void remove_item_closing(int i, int close_apps) {
     Item *it = &items[i];
-    close_display(it);
+    close_display(it, close_apps);
     if (it->cap) capture_stop(it->cap);
     if (it->tex) glDeleteTextures(1, &it->tex);
     memmove(&items[i], &items[i + 1], sizeof *items * (size_t)(item_count - i - 1));
@@ -388,14 +455,23 @@ static void remove_item(int i) {
     touch();
 }
 
+static void remove_item(int i) { remove_item_closing(i, 0); }
+
 /** A layout file's item line into [it] (zeroed first; a window is dormant until found): 1, else 0. */
 static int parse_item(const char *line, Item *it) {
     char kind[16], key[64], cls[64] = "-", title[64] = "-";
     float yaw, pitch, width, distance, scale = 1, turn = 0, tilt = 0, roll = 0;
     int curved = 0, pw = DISPLAY_W, ph = DISPLAY_H, free_shape = 0;
     memset(it, 0, sizeof *it);
-    if (sscanf(line, "%15s %63s", kind, key) < 2 || kind[0] == '#') return 0;
-    if (!strcmp(kind, "output") &&
+    if (sscanf(line, "%15s", kind) < 1 || kind[0] == '#') return 0;
+    if ((!strcmp(kind, "empty") || !strcmp(kind, "virtual")) &&
+        sscanf(line, "%*s %f %f %f %f %d %d %d %f %d %f %f %f", &yaw, &pitch, &width, &distance, &curved, &pw, &ph, &scale, &free_shape, &turn,
+               &tilt, &roll) >= 9) {
+        it->kind = kind[0] == 'v' ? VIRTUAL : WINDOW, it->empty = kind[0] == 'e';
+        snprintf(key, sizeof key, "%s", "");
+    } else if (sscanf(line, "%15s %63s", kind, key) < 2) {
+        return 0;
+    } else if (!strcmp(kind, "output") &&
         sscanf(line, "%*s %*s %f %f %f %f %d %f %f %f", &yaw, &pitch, &width, &distance, &curved, &turn, &tilt, &roll) >= 4) {
         it->kind = OUTPUT;
     } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %63s %f %f %f %f %d %d %d %f %d %f %f %f", cls, title, &yaw, &pitch, &width,
@@ -408,8 +484,8 @@ static int parse_item(const char *line, Item *it) {
         return 0;
     }
     snprintf(it->key, sizeof it->key, "%s", key);
-    if (strcmp(cls, "-")) snprintf(it->cls, sizeof it->cls, "%s", cls);
-    if (strcmp(title, "-")) snprintf(it->title, sizeof it->title, "%s", title);
+    if (strcmp(cls, "-") && !it->empty) snprintf(it->cls, sizeof it->cls, "%s", cls);
+    if (strcmp(title, "-") && !it->empty) snprintf(it->title, sizeof it->title, "%s", title);
     it->yaw = wrap(yaw), it->pitch = clampf(pitch, -MAX_PITCH, MAX_PITCH);
     it->distance = clampf(distance, MIN_DISTANCE, MAX_DISTANCE), it->width = fmaxf(0.02f, width);
     it->turn = clampf(turn, -MAX_TURN, MAX_TURN), it->tilt = clampf(tilt, -MAX_TURN, MAX_TURN), it->roll = wrap(roll);
@@ -423,7 +499,7 @@ static int parse_item(const char *line, Item *it) {
 static void place_as(Item *it, const Item *from) {
     it->yaw = from->yaw, it->pitch = from->pitch, it->width = from->width, it->distance = from->distance;
     it->turn = from->turn, it->tilt = from->tilt, it->roll = from->roll, it->curved = from->curved;
-    if (it->kind == WINDOW) it->px_w = from->px_w, it->px_h = from->px_h, it->scale = from->scale, it->free_shape = from->free_shape;
+    if (has_display(it)) it->px_w = from->px_w, it->px_h = from->px_h, it->scale = from->scale, it->free_shape = from->free_shape;
 }
 
 /** An item from a layout file into the space. */
@@ -432,7 +508,7 @@ static Item *adopt(const Item *from) {
     if (!it) return NULL;
     snprintf(it->title, sizeof it->title, "%s", from->title);
     place_as(it, from);
-    it->dormant = from->dormant;
+    it->dormant = from->dormant, it->empty = from->empty;
     return it;
 }
 
@@ -466,8 +542,8 @@ static HyprMonitor hy_monitors[HYPR_MAX_MONITORS];
 static HyprWindow hy_windows[HYPR_MAX_WINDOWS];
 static int hy_monitor_count, hy_window_count, hy_layout_ok, hy_cursor_x, hy_cursor_y, hy_cursor_ok;
 static uint64_t hy_layout_at;
-// Asked of the thread: focus a window, then put the cursor somewhere.
-static char want_focus[24];
+// Asked of the thread: focus a window (or a monitor), then put the cursor somewhere.
+static char want_focus[24], want_focus_monitor[16];
 static int want_warp, want_warp_x, want_warp_y;
 static uint64_t want_warp_at;
 
@@ -479,20 +555,23 @@ static void *hypr_thread(void *arg) {
     int hands_off = getenv("XDESK_TEST") != NULL; // offscreen tests: the real cursor is someone's
     for (;;) {
         pthread_mutex_lock(&hy_lock);
-        char focus[24];
+        char focus[24], focus_monitor[16];
         memcpy(focus, want_focus, sizeof focus);
-        want_focus[0] = 0;
+        memcpy(focus_monitor, want_focus_monitor, sizeof focus_monitor);
+        want_focus[0] = want_focus_monitor[0] = 0;
         int warp = want_warp && now_ns() >= want_warp_at, wx = want_warp_x, wy = want_warp_y;
         if (warp) want_warp = 0;
         pthread_mutex_unlock(&hy_lock);
         if (focus[0] && !hands_off) hypr_focus_window(focus);
+        if (focus_monitor[0] && !hands_off) hypr_focus_monitor(focus_monitor);
         if (warp && !hands_off) hypr_move_cursor(wx, wy);
-        if (focus[0] || warp) next_layout = 0; // what that changed, at once
+        if (focus[0] || focus_monitor[0] || warp) next_layout = 0; // what that changed, at once
         int x, y, ok = hypr_cursor(&x, &y) == 0;
         int nm = -1, nw = -1;
         if (now_ns() >= next_layout) {
             nm = hypr_monitors(mons, HYPR_MAX_MONITORS);
             nw = hypr_windows(wins, HYPR_MAX_WINDOWS);
+            if (nm > 0) hypr_layers_up(mons, nm);
             next_layout = now_ns() + LAYOUT_POLL_NS;
         }
         pthread_mutex_lock(&hy_lock);
@@ -534,7 +613,7 @@ static const HyprMonitor *monitor_named(const char *name) {
 
 static int in_space(int kind, const char *key) {
     for (int i = 0; i < item_count; i++)
-        if (items[i].kind == kind && !items[i].dormant && !strcmp(items[i].key, key)) return 1;
+        if (items[i].kind == kind && !items[i].dormant && !items[i].empty && !strcmp(items[i].key, key)) return 1;
     return 0;
 }
 
@@ -574,7 +653,8 @@ static void name_display(Item *it) {
 
 /** Each display's place: the first one's left edge on the monitors' right edge (lan-mouse puts no
  * strip on a left edge that meets a right edge), each next one's on the one before's, and each
- * lower than the one before by a gap, so no two share an edge the cursor could cross by itself. */
+ * lower than the one before by a gap, so no two share an edge the cursor could cross by itself.
+ * An empty display and a virtual monitor are opened without a window. */
 static void place_displays(void) {
     if (testing) return;
     int right = 0, bottom = 0;
@@ -586,13 +666,15 @@ static void place_displays(void) {
     int x = right, y = bottom + DISPLAY_GAP;
     for (int i = 0; i < item_count; i++) {
         Item *it = &items[i];
-        if (it->kind != WINDOW || it->dormant || !it->disp[0]) continue;
+        if (!has_display(it) || it->dormant) continue;
+        if (!it->disp[0] && (it->empty || it->kind == VIRTUAL)) name_display(it), it->disp_state = DISPLAY_NONE;
+        if (!it->disp[0]) continue;
         int lw = (int)roundf((float)it->px_w / it->scale), lh = (int)roundf((float)it->px_h / it->scale);
-        DisplaySpec s = {.w = it->px_w, .h = it->px_h, .scale = it->scale, .x = x, .y = y};
+        DisplaySpec s = {.w = it->px_w, .h = it->px_h, .scale = it->scale, .x = x, .y = y, .desktop = it->kind == VIRTUAL};
         snprintf(s.name, sizeof s.name, "%s", it->disp);
-        snprintf(s.address, sizeof s.address, "%s", it->address);
+        snprintf(s.address, sizeof s.address, "%s", it->empty ? "" : it->address);
         x += lw, y += lh + DISPLAY_GAP;
-        if (!s.address[0]) continue;
+        if (!s.address[0] && it->kind == WINDOW && !it->empty) continue;
         if (it->disp_state == DISPLAY_NONE) {
             it->disp_state = DISPLAY_OPENING, it->opened_at = now_ns();
             displays_open(&s);
@@ -606,10 +688,11 @@ static void place_displays(void) {
     }
 }
 
-static void close_display(Item *it) {
-    if (it->kind != WINDOW || !it->disp[0]) return;
+static void close_display(Item *it, int close_apps) {
+    if (!has_display(it) || !it->disp[0]) return;
     if (it->cap) capture_stop(it->cap), it->cap = NULL;
-    if (!testing) displays_close(it->disp, it->present ? it->address : "", it->home_ws);
+    // A virtual monitor's windows go to the first monitor, unless closed.
+    if (!testing) displays_close(it->disp, it->present && !it->empty ? it->address : "", it->kind == VIRTUAL ? 0 : it->home_ws, close_apps);
     it->disp[0] = 0, it->disp_state = DISPLAY_NONE, it->reachable = 0;
     it->sent_x = it->sent_y = it->sent_w = it->sent_h = 0, it->sent_scale = 0;
 }
@@ -623,12 +706,18 @@ static void give_display(Item *it, const HyprWindow *w) {
     it->disp_state = DISPLAY_NONE;
 }
 
-/** Windows from the layout, looked for by their ID and then by class (and title) for a while. */
+/** Windows from the layout, looked for by their ID and then by class (and title) for a while; one not
+ * found by then is an empty display, where it was (its class kept: looked for again next run). */
 static void find_dormant(void) {
     uint64_t now = now_ns();
     for (int i = 0; i < item_count; i++) {
         Item *it = &items[i];
-        if (it->kind != WINDOW || !it->dormant || now > it->seek_until) continue;
+        if (it->kind != WINDOW || !it->dormant) continue;
+        if (now > it->seek_until) {
+            printf("layout: no window for %s (%s): an empty display there\n", it->key, it->cls[0] ? it->cls : "?");
+            it->dormant = 0, it->empty = 1, it->disp_state = DISPLAY_NONE;
+            continue;
+        }
         const HyprWindow *w = window_by_stable(it->key);
         if (!w && it->cls[0]) {
             for (int pass = 0; pass < 2 && !w; pass++)
@@ -649,7 +738,44 @@ static void find_dormant(void) {
     }
 }
 
-/** Hyprland's news into the items: where each is, whether it can be used; closed windows leave. */
+/** A window's display with no window now (it closed, or went elsewhere): empty, for the next. */
+static void make_empty(Item *it) {
+    it->empty = 1, it->vacant = 1;
+    it->key[0] = it->cls[0] = it->title[0] = it->address[0] = 0;
+    it->missing_since = it->away_since = it->unfilled_since = 0, it->fill_tries = 0, it->home_ws = 0;
+    snprintf(it->name, sizeof it->name, "Empty");
+    if (!testing && it->disp[0]) displays_fill(it->disp, "");
+    touch();
+}
+
+/** A window on display [m] that no item has (opened there): the one used last, or NULL. */
+static const HyprWindow *newcomer(const HyprMonitor *m) {
+    const HyprWindow *best = NULL;
+    for (int k = 0; k < window_count; k++) {
+        const HyprWindow *w = &windows[k];
+        if (w->monitor != m->id || w->workspace != m->workspace || !w->mapped || w->hidden || !w->stable[0] || !strcmp(w->cls, "xdesk")) continue;
+        if (!in_space(WINDOW, w->stable) && (!best || w->focus_history < best->focus_history)) best = w;
+    }
+    return best;
+}
+
+/** Window [w], opened on item [it]'s display, is its window now: it fills the display. */
+static void fill_with(Item *it, const HyprWindow *w) {
+    printf("%s: window %s (%s) opened on it fills it\n", it->disp, w->stable, w->cls);
+    snprintf(it->key, sizeof it->key, "%s", w->stable);
+    it->cls[0] = it->title[0] = 0;
+    window_fields(it, w);
+    it->empty = 0, it->vacant = 0, it->present = 1;
+    it->missing_since = it->away_since = it->unfilled_since = 0, it->fill_tries = 0, it->home_ws = 0;
+    if (!testing) displays_fill(it->disp, w->address);
+    char t[200];
+    snprintf(t, sizeof t, "On its display: %.80s", w->title[0] ? w->title : w->cls);
+    app_toast(t);
+    touch();
+}
+
+/** Hyprland's news into the items: where each is, whether it can be used; closed windows leave
+ * their displays empty, and a window opened on an empty one fills it. */
 static void sync_items(void) {
     pthread_mutex_lock(&hy_lock);
     monitor_count = hy_monitor_count, window_count = hy_window_count, layout_ok = hy_layout_ok, layout_at = hy_layout_at;
@@ -675,23 +801,32 @@ static void sync_items(void) {
             continue;
         }
         if (it->dormant) continue;
-        const HyprWindow *w = window_by_stable(it->key);
-        if (w) {
+        const HyprWindow *w = it->kind == WINDOW && !it->empty ? window_by_stable(it->key) : NULL;
+        if (it->kind == VIRTUAL) {
+            snprintf(it->name, sizeof it->name, "Virtual monitor%s%s", it->disp[0] ? " " : "", it->disp);
+        } else if (it->empty) {
+            snprintf(it->name, sizeof it->name, "Empty");
+        } else if (w) {
             it->present = 1, it->missing_since = 0;
             window_fields(it, w);
         } else if (!it->missing_since) {
             it->missing_since = now;
         }
-        if (it->missing_since && now - it->missing_since > MISSING_NS) {
-            printf("window %s closed: out of the space\n", it->key);
-            remove_item(i);
-            continue;
+        if (!it->empty && it->missing_since && now - it->missing_since > MISSING_NS) {
+            if (it->disp_state != DISPLAY_OPEN) {
+                printf("window %s closed: out of the space\n", it->key);
+                remove_item(i);
+                continue;
+            }
+            printf("window %s closed: its display stays, empty\n", it->key);
+            make_empty(it);
         }
+        it->vacant = it->kind == WINDOW && (it->empty || !w);
         if (!it->disp[0]) continue;
         int state = displays_state(it->disp);
         if (it->disp_state == DISPLAY_OPENING && state == DISPLAY_NONE) state = DISPLAY_OPENING; // queued
         if (state == DISPLAY_FAILED) {
-            app_toast("Hyprland wouldn't give that window a display of its own");
+            app_toast(it->kind == WINDOW && !it->empty ? "Hyprland wouldn't give that window a display of its own" : "Hyprland wouldn't make that display");
             it->disp[0] = 0, it->disp_state = DISPLAY_NONE;
             remove_item(i);
             continue;
@@ -704,16 +839,36 @@ static void sync_items(void) {
         it->disp_state = state;
         const HyprMonitor *m = monitor_named(it->disp);
         if (m && state == DISPLAY_OPEN) {
-            it->reachable = w && w->monitor == m->id;
-            // Its window fullscreen there, over the bar (which fades out); made so again if it left
-            // that (a few times: not a fight with someone who wants it otherwise).
-            int filled = w && w->fullscreen == 2;
-            it->x = m->x, it->y = m->y, it->w = m->w, it->h = m->h, it->bar = filled ? 0 : m->reserved_top;
-            if (filled || !it->reachable) it->unfilled_since = 0;
-            else if (!it->unfilled_since) it->unfilled_since = now;
-            else if (now - it->unfilled_since > MISMATCH_NS && it->fill_tries < 3) {
-                displays_fill(it->disp, it->address);
-                it->fill_tries++, it->unfilled_since = 0;
+            it->present = 1, it->reachable = 1;
+            it->x = m->x, it->y = m->y, it->w = m->w, it->h = m->h, it->bar = m->reserved_top;
+            if (it->kind == WINDOW) {
+                int on = w && w->monitor == m->id;
+                // No window of its own on it, and one opened there (the cursor on it, an app started):
+                // that one fills it.
+                const HyprWindow *n = on ? NULL : newcomer(m);
+                if (n) fill_with(it, n), w = n, on = 1;
+                // Its window moved off it by hand, and not back after a while: no longer the display's.
+                if (w && !on) {
+                    if (!it->away_since) it->away_since = now;
+                    else if (now - it->away_since > MISSING_NS) {
+                        printf("window %s moved off %s: the display stays, empty\n", it->key, it->disp);
+                        make_empty(it);
+                        w = NULL;
+                    }
+                } else {
+                    it->away_since = 0;
+                }
+                it->vacant = !on;
+                // Its window fullscreen there, over the bar (which fades out); made so again if it left
+                // that (a few times: not a fight with someone who wants it otherwise).
+                int filled = on && w->fullscreen == 2;
+                if (filled || !on) it->bar = 0;
+                if (filled || !on) it->unfilled_since = 0;
+                else if (!it->unfilled_since) it->unfilled_since = now;
+                else if (now - it->unfilled_since > MISMATCH_NS && it->fill_tries < 3) {
+                    displays_fill(it->disp, it->address);
+                    it->fill_tries++, it->unfilled_since = 0;
+                }
             }
             // Not where it was put (a config reload undoes rules): put again, after a while.
             int off = m->x != it->sent_x || m->y != it->sent_y || m->px_w != it->sent_w || m->px_h != it->sent_h;
@@ -727,7 +882,7 @@ static void sync_items(void) {
             // Its output went away (removed by someone else): a new one.
             printf("displays: %s is gone: a new one\n", it->disp);
             if (it->cap) capture_stop(it->cap), it->cap = NULL;
-            displays_close(it->disp, "", 0);
+            displays_close(it->disp, "", 0, 0);
             it->disp_state = DISPLAY_NONE, it->opened_at = now;
         }
     }
@@ -791,7 +946,7 @@ static int drag_sx, drag_sy, drag_px_w0;
 // Use: the item the real cursor is on and where.
 static int desk_item = -1, warp_item = -1, prev_ok, prev_x, prev_y, focus_item = -1;
 static float desk_u = 0.5f, desk_v = 0.5f;
-static uint64_t warp_at, focus_at, rescued_at;
+static uint64_t warp_at, focus_at, rescued_at, monitor_focus_at;
 // The right-click menu: pages of rows, hung where it was opened.
 enum { PAGE_MAIN, PAGE_RESOLUTION, PAGE_SCALE };
 enum { M_NONE, M_PAGE, M_BACK, M_RESOLUTION, M_FREE, M_SCALE_HEAD, M_SLIDER, M_CURVE, M_SQUARE, M_OUT };
@@ -806,7 +961,7 @@ static float menu_anchor[3], menu_rect[MAX_ROWS][4];
 static float slide_scale, slider_x0, slider_w; // the scale page: its value while dragged; the track, screen pixels
 static void slide_motion(void);
 // The panels: the keys or the saved layouts, one at a time (panels below).
-enum { P_NONE, P_KEYS, P_LAYOUTS };
+enum { P_NONE, P_KEYS, P_LAYOUTS, P_SETTINGS };
 static int panel_kind;
 static Item panel_item; // where it hangs, and its shape: drawn and aimed at as an item is
 static int panel_at(const float *d);
@@ -852,7 +1007,7 @@ static int item_at(const float *d, int *corner, int *side, float *u_out, float *
             if (acosf(fminf(1, dot3(p, d))) * DEG < grab) near = k;
         }
         float gu = grab / degrees_wide(&items[i]), gv = grab / degrees_tall(&items[i]);
-        if (near < 0 && items[i].kind == WINDOW && items[i].free_shape) {
+        if (near < 0 && has_display(&items[i]) && items[i].free_shape) {
             if (v > 0 && v < 1 && fabsf(u) < gu) edge = LEFT;
             else if (v > 0 && v < 1 && fabsf(u - 1) < gu) edge = RIGHT;
             else if (u > 0 && u < 1 && fabsf(v) < gv) edge = TOP;
@@ -1035,7 +1190,21 @@ static void follow_real_cursor(void) {
         prev_x = x, prev_y = y, prev_ok = 1;
         float cu, cv;
         int over = covering(in, desk_u, desk_v, &cu, &cv);
-        if (over >= 0) send_cursor(over, cu, cv);
+        if (over >= 0) {
+            send_cursor(over, cu, cv);
+            return;
+        }
+        // On an empty display, or a virtual monitor's desktop: its monitor focused (a warp onto it
+        // doesn't), so what's opened now opens there; the cursor put back where it was.
+        const HyprMonitor *m = it->disp[0] && (it->vacant || it->kind == VIRTUAL) ? monitor_named(it->disp) : NULL;
+        if (m && !m->focused && !window_under(x, y) && now >= monitor_focus_at && layout_at > monitor_focus_at) {
+            printf("use: focus to %s, which the cursor is on\n", it->disp);
+            pthread_mutex_lock(&hy_lock);
+            snprintf(want_focus_monitor, sizeof want_focus_monitor, "%s", it->disp);
+            want_warp = 1, want_warp_x = x, want_warp_y = y, want_warp_at = now + WARP_DELAY_NS;
+            pthread_mutex_unlock(&hy_lock);
+            warp_item = in, warp_at = now, monitor_focus_at = now + FOCUS_CHECK_NS;
+        }
         return;
     }
     if (trapped(x, y)) {
@@ -1071,12 +1240,18 @@ static void enter_arrange(const char *why) {
     if (!desk_dir(d)) gaze(d);
     set_cursor_dir(d);
     if (!project(d, &x, &y)) gaze(d), set_cursor_dir(d);
+    // The keyboard to xdesk's own window at once: the cursor put under it alone moves the keyboard
+    // only once the mouse moves.
+    const HyprWindow *own = NULL;
+    for (int k = 0; k < window_count && !own; k++)
+        if (!strcmp(windows[k].cls, "xdesk")) own = &windows[k];
+    pthread_mutex_lock(&hy_lock);
+    if (own) snprintf(want_focus, sizeof want_focus, "%s", own->address);
     if (glasses_monitor_known) {
-        pthread_mutex_lock(&hy_lock);
         want_warp = 1, want_warp_x = glasses_monitor.x + glasses_monitor.w / 2, want_warp_y = glasses_monitor.y + glasses_monitor.h / 2;
         want_warp_at = now_ns();
-        pthread_mutex_unlock(&hy_lock);
     }
+    pthread_mutex_unlock(&hy_lock);
     SDL_SetWindowRelativeMouseMode(window, true);
     printf("arrange (%s)\n", why);
 }
@@ -1239,15 +1414,64 @@ static void toggle_curve(int i) {
     app_toast(it->curved ? "Curved around you" : "Flat");
 }
 
-/** Out of the space: a window goes back to the monitors. */
+/** Out of the space: a window goes back to the monitors (a virtual monitor's windows too). */
 static void take_out(int i) {
     char t[200];
-    snprintf(t, sizeof t, "Out of the space: %.80s", items[i].name[0] ? items[i].name : items[i].key);
+    if (items[i].kind == WINDOW && items[i].empty) snprintf(t, sizeof t, "Empty display taken out");
+    else snprintf(t, sizeof t, "Out of the space: %.80s", items[i].name[0] ? items[i].name : items[i].key);
     remove_item(i);
     app_toast(t);
 }
 
-/** A window into the space where the viewer looks, on a display of its own; or out again: the last
+/** Alt+W: what the cursor is on (the world cursor's, while arranging) closed, display and all: a
+ * window's app and its display, or a virtual monitor and its apps (or, as the settings have it,
+ * they go to the first monitor). */
+static void close_here(void) {
+    int i = mode == ARRANGE ? hover : desk_item;
+    if (i < 0 || i >= item_count) {
+        app_toast("Point at a window's display or a virtual monitor to close it");
+        return;
+    }
+    Item *it = &items[i];
+    char t[200];
+    if (it->kind == OUTPUT) {
+        snprintf(t, sizeof t, "%.80s is a monitor: %s takes it out of the space", it->name, kt(K_TAKE_OUT));
+        app_toast(t);
+        return;
+    }
+    int apps = it->kind == WINDOW || !close_moves_apps;
+    if (it->kind == VIRTUAL) snprintf(t, sizeof t, "Closed the virtual monitor%s", apps ? " and its apps" : "; its apps went to your monitor");
+    else if (it->empty || !it->present) snprintf(t, sizeof t, "Closed the empty display");
+    else snprintf(t, sizeof t, "Closed %.80s, display and all", it->name);
+    printf("close: %s (%s)%s\n", it->disp[0] ? it->disp : "no display", it->name, apps ? ", its apps too" : "");
+    remove_item_closing(i, apps);
+    app_toast(t);
+}
+
+/** Where a new item goes: at the world cursor while arranging, if the settings say so; else where
+ * the viewer looks. */
+static void new_place(float *d) {
+    if (place_at_cursor && mode == ARRANGE) cursor_dir(d);
+    else gaze(d);
+}
+
+/** New item [it] (the last) where new things go: in front of whatever is there already, as wide as
+ * one display pixel per glasses pixel at its centre. */
+static void place_new(Item *it) {
+    float d[3];
+    new_place(d);
+    it->yaw = yaw_of(d), it->pitch = clampf(pitch_of(d), -60, 60);
+    for (int i = 0; i < item_count - 1; i++) {
+        float u, v, t;
+        if (!items[i].dormant && hit_item(&items[i], d, &u, &v, &t) && u >= 0 && u <= 1 && v >= 0 && v <= 1)
+            it->distance = fminf(it->distance, clampf(items[i].distance * 0.85f, MIN_DISTANCE, MAX_DISTANCE));
+    }
+    float per_degree = (float)view_w / (2 * atanf(app_tan_x() * zoom) * DEG);
+    it->width = width_for(0, clampf((float)it->px_w / per_degree, MIN_DEGREES, 100) / DEG, it->distance);
+    touch();
+}
+
+/** A window into the space where new things go, on a display of its own; or out again: the last
  * one used outside xdesk. */
 static void toggle_window(void) {
     if (!layout_ok) {
@@ -1264,7 +1488,7 @@ static void toggle_window(void) {
         return;
     }
     for (int i = 0; i < item_count; i++)
-        if (items[i].kind == WINDOW && !items[i].dormant && !strcmp(items[i].key, w->stable)) {
+        if (items[i].kind == WINDOW && !items[i].dormant && !items[i].empty && !strcmp(items[i].key, w->stable)) {
             take_out(i);
             return;
         }
@@ -1273,21 +1497,25 @@ static void toggle_window(void) {
     sanitize(it->cls);
     give_display(it, w);
     it->jump_in = mode == USE;
-    float d[3];
-    gaze(d);
-    it->yaw = yaw_of(d), it->pitch = clampf(pitch_of(d), -60, 60);
-    // In front of whatever is there already.
-    for (int i = 0; i < item_count - 1; i++) {
-        float u, v, t;
-        if (!items[i].dormant && hit_item(&items[i], d, &u, &v, &t) && u >= 0 && u <= 1 && v >= 0 && v <= 1)
-            it->distance = fminf(it->distance, clampf(items[i].distance * 0.85f, MIN_DISTANCE, MAX_DISTANCE));
-    }
-    // One display pixel per glasses pixel at its centre.
-    float per_degree = (float)view_w / (2 * atanf(app_tan_x() * zoom) * DEG);
-    it->width = width_for(0, clampf((float)it->px_w / per_degree, MIN_DEGREES, 100) / DEG, it->distance);
-    touch();
+    place_new(it);
     char t[200];
     snprintf(t, sizeof t, "In the space on a display of its own: %.80s", w->title);
+    app_toast(t);
+}
+
+/** Alt+A: an empty display where new things go, for an app to fill; Alt+M: a virtual monitor. */
+static void add_display(int kind) {
+    Item *it = add_item(kind, "", NULL);
+    if (!it) return;
+    it->empty = kind == WINDOW;
+    snprintf(it->name, sizeof it->name, "%s", kind == WINDOW ? "Empty" : "Virtual monitor");
+    place_new(it);
+    char t[200];
+    if (kind == WINDOW)
+        snprintf(t, sizeof t, "An empty display, %d × %d at %.4g×: put the cursor on it and open an app", it->px_w, it->px_h, it->scale);
+    else
+        snprintf(t, sizeof t, "A virtual monitor, %d × %d at %.4g×: its windows lay out in %d × %d", it->px_w, it->px_h, it->scale,
+                 (int)roundf((float)it->px_w / it->scale), (int)roundf((float)it->px_h / it->scale));
     app_toast(t);
 }
 
@@ -1297,10 +1525,10 @@ static void add_monitor(void) {
         if (!is_real(&monitors[k]) || in_space(OUTPUT, monitors[k].name)) continue;
         Item *it = add_item(OUTPUT, monitors[k].name, NULL);
         if (!it) return;
-        float d[3];
-        gaze(d);
-        it->yaw = yaw_of(d), it->pitch = clampf(pitch_of(d), -60, 60);
         it->w = monitors[k].w, it->h = monitors[k].h;
+        float d[3];
+        new_place(d);
+        it->yaw = yaw_of(d), it->pitch = clampf(pitch_of(d), -60, 60);
         touch();
         char t[96];
         snprintf(t, sizeof t, "In the space: monitor %.31s", monitors[k].name);
@@ -1359,7 +1587,7 @@ static void resize_to(const float *d) {
     if (!surface_hit(&drag_frame, d, &x, &y, NULL)) return;
     float a = aspect_of(it), w = 2 * drag_hw, h = 2 * drag_hh;
     float lo = width_for(it->curved, MIN_DEGREES / DEG, it->distance), hi = width_for(it->curved, MAX_DEGREES / DEG, it->distance);
-    int free_shape = it->kind == WINDOW && it->free_shape;
+    int free_shape = has_display(it) && it->free_shape;
     if (drag_sx && drag_sy && !free_shape) {
         w = clampf(fmaxf((x - drag_fx) * (float)drag_sx, (y - drag_fy) * (float)drag_sy * a), lo, hi), h = w / a;
     } else {
@@ -1377,7 +1605,7 @@ static void resize_to(const float *d) {
 
 /** A free shape, once dragged: the display gets the pixels for it, as many per metre as before. */
 static void reshape_display(Item *it) {
-    if (it->kind != WINDOW || it->shape <= 0) return;
+    if (!has_display(it) || it->shape <= 0) return;
     float per_metre = (float)drag_px_w0 / drag_width0;
     it->px_w = round_to(clampf(it->width * per_metre, 320, 7680), PIXEL_STEP);
     it->px_h = round_to(clampf(it->width / it->shape * per_metre, 240, 4320), PIXEL_STEP);
@@ -1470,7 +1698,7 @@ static void open_menu(int i, int page) {
     } else {
         snprintf(t, sizeof t, "<b>%.70s</b>", name);
         add_row(t, M_NONE, 0);
-        if (it->kind == WINDOW) {
+        if (has_display(it)) {
             snprintf(t, sizeof t, "Resolution   <b>%d × %d</b>%s   ›", it->px_w, it->px_h, it->free_shape ? "  (free)" : "");
             add_row(t, M_PAGE, PAGE_RESOLUTION);
             snprintf(t, sizeof t, "Scale   <b>%.4g×</b>   <span foreground='#a8b0c0'>lays out %d × %d</span>   ›", it->scale, lw, lh);
@@ -1483,7 +1711,11 @@ static void open_menu(int i, int page) {
                      it->roll);
             add_row(t, M_SQUARE, 0);
         }
-        add_row(it->kind == WINDOW ? "Back to the monitor" : "Out of the space", M_OUT, 0);
+        add_row(it->kind == VIRTUAL  ? "Take it out (its windows go to your monitor)"
+                : it->kind == OUTPUT ? "Out of the space"
+                : it->empty          ? "Take it out"
+                                     : "Back to the monitor",
+                M_OUT, 0);
     }
     g_free(name);
 }
@@ -1638,7 +1870,7 @@ static void space_release(int button) {
     } else if (was == MOVE || was == RESIZE) {
         if (was == RESIZE) reshape_display(it);
         char text[128];
-        if (it->kind == WINDOW)
+        if (has_display(it))
             snprintf(text, sizeof text, "%.0f degrees wide, %.2f m away, display %d × %d", degrees_wide(it), it->distance, it->px_w, it->px_h);
         else
             snprintf(text, sizeof text, "%.0f degrees wide, %.2f m away", degrees_wide(it), it->distance);
@@ -1702,6 +1934,12 @@ static void do_action(Action a, float amount, int fine) {
     case K_KEYS:
         if (panel_kind == P_KEYS) panel_close();
         else panel_open(P_KEYS);
+        break;
+    case K_ADD_EMPTY: add_display(WINDOW); break;
+    case K_ADD_VIRTUAL: add_display(VIRTUAL); break;
+    case K_SETTINGS:
+        if (panel_kind == P_SETTINGS) panel_close();
+        else panel_open(P_SETTINGS);
         break;
     case K_GLASSES_SMALLER:
     case K_GLASSES_BIGGER:
@@ -1834,6 +2072,8 @@ static void run_command(const char *c) {
         else leave_arrange();
     } else if (!strcmp(c, "add-window")) {
         toggle_window();
+    } else if (!strcmp(c, "close")) {
+        close_here();
     } else if (!strcmp(c, "add-monitor")) {
         add_monitor();
     } else if (!strcmp(c, "zoom-reset")) {
@@ -1980,7 +2220,9 @@ static const char *QUAD_VERTEX =
     "}\n";
 
 // Mode 0: a mirrored picture, opaque. 1: a flat colour. 2: text (premultiplied BGRA). 3: the
-// cursor, a white disc with a dark rim. Everything comes out premultiplied.
+// cursor, a white disc with a dark rim. 4: an empty display, black with a rounded white line inside
+// its edge (tint: its width over its height, then the line's width, the corners' radius and how far
+// in, as fractions of its height). Everything comes out premultiplied.
 static const char *QUAD_FRAGMENT =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -1999,6 +2241,13 @@ static const char *QUAD_FRAGMENT =
     "  } else if (mode == 2) {\n"
     "    vec4 c = texture(tex, uv);\n"
     "    color = vec4(c.bgr, c.a) * tint.a;\n"
+    "  } else if (mode == 4) {\n"
+    "    vec2 p = (uv - 0.5) * vec2(tint.x, 1.0);\n"
+    "    vec2 q = abs(p) - (vec2(tint.x, 1.0) * 0.5 - tint.w) + tint.z;\n"
+    "    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - tint.z;\n"
+    "    float w = fwidth(d);\n"
+    "    float a = 1.0 - smoothstep(tint.y * 0.5 - w, tint.y * 0.5 + w, abs(d));\n"
+    "    color = vec4(vec3(0.92 * a), 1.0);\n"
     "  } else {\n"
     "    float r = length(uv * 2.0 - 1.0);\n"
     "    float a = 1.0 - smoothstep(0.85, 1.0, r);\n"
@@ -2085,6 +2334,30 @@ static void draw_patch(const float *mvp, const Surface *s, float x0, float x1, f
     draw_quad(mvp, q, 1, tint, 0);
 }
 
+/** Label [l] on surface [s], centred [y] metres up from its middle, [per_px] metres a label pixel. */
+static void draw_label_on(const float *mvp, const Surface *s, const Label *l, float y, float per_px) {
+    if (!l) return;
+    float w = (float)l->w * per_px / 2, h = (float)l->h * per_px / 2, q[4][3];
+    static const float WHITE[4] = {1, 1, 1, 1};
+    surface_point(s, -w, y + h, q[0], NULL), surface_point(s, w, y + h, q[1], NULL);
+    surface_point(s, -w, y - h, q[2], NULL), surface_point(s, w, y - h, q[3], NULL);
+    glBindTexture(GL_TEXTURE_2D, l->tex);
+    draw_quad(mvp, q, 2, WHITE, 0);
+}
+
+/** A display with nothing of its own to show: black, a rounded white line inside its edge, [title]
+ * in the middle and [hint] under it. */
+static void draw_blank(const float *mvp, const Item *it, const char *title, const char *hint) {
+    Surface s;
+    surface_of(it, &s);
+    float params[4] = {aspect_of(it), 0.006f, 0.05f, 0.03f};
+    draw_surface(mvp, it, 0, 4, params, 0);
+    float per_px = 2 * s.hh * 0.085f / 96; // the title's letters about a twelfth of its height
+    const Label *big = label_box(title, 96, 0, 0), *small = hint ? label_box(hint, 40, 0, 0) : NULL;
+    draw_label_on(mvp, &s, big, small ? 2 * s.hh * 0.03f : 0, per_px);
+    if (small) draw_label_on(mvp, &s, small, -2 * s.hh * 0.06f, per_px);
+}
+
 /** Pixel rectangle [x, y, w, h] (top-left origin) as corners, for the screen matrix. */
 static void pixel_corners(float x, float y, float w, float h, float out[4][3]) {
     float c[4][3] = {{x, y, 0}, {x + w, y, 0}, {x, y + h, 0}, {x + w, y + h, 0}};
@@ -2124,7 +2397,8 @@ static void upload(void *ctx, const uint8_t *px, int w, int h, int bgr) {
 // shown flat, facing the viewer, as an item is. Its controls are laid out as it's drawn: hits[] has
 // where each one was, in its pixels, for the cursor's ray to find. Drag it by anywhere else.
 
-enum { H_CLOSE = 1, H_CHIP, H_RESET, H_RESET_ALL, H_OPEN, H_OVER, H_DELETE, H_YES, H_NO, H_NEW, H_NAME_SAVE, H_NAME_CANCEL };
+enum { H_CLOSE = 1, H_CHIP, H_RESET, H_RESET_ALL, H_OPEN, H_OVER, H_DELETE, H_YES, H_NO, H_NEW, H_NAME_SAVE, H_NAME_CANCEL,
+       H_PLACE, H_RES, H_SCALE, H_CLOSE_APPS };
 #define HIT(kind, index) ((kind) << 8 | (index))
 #define PANEL_DISTANCE 1.0f
 #define CONFIRM_NS 4000000000ull
@@ -2163,14 +2437,18 @@ static const KeyRow KEY_ROWS[] = {
     {"Take it out of the space", K_TAKE_OUT, K_COUNT, DESK_ROWS},
     {"Add a monitor", K_ADD_MONITOR, K_COUNT, DESK_ROWS},
     {"Add the window used last", K_ADD_LAST_WINDOW, K_COUNT, DESK_ROWS},
+    {"Add an empty display, for an app", K_ADD_EMPTY, K_COUNT, DESK_ROWS},
+    {"Add a virtual monitor", K_ADD_VIRTUAL, K_COUNT, DESK_ROWS},
     {"Move everything (hold it, move the mouse)", K_MOVE_ALL, K_COUNT, DESK_ROWS},
     {"Center everything where you look", K_CENTER_ALL, K_COUNT, DESK_ROWS},
     {"Layouts", K_LAYOUTS, K_COUNT, DESK_ROWS},
     {"Keys (this panel)", K_KEYS, K_COUNT, DESK_ROWS},
+    {"Settings", K_SETTINGS, K_COUNT, DESK_ROWS},
     {"Glasses picture smaller · bigger", K_GLASSES_SMALLER, K_GLASSES_BIGGER, DESK_ROWS | NOT_HOST},
     {"Glasses picture nearer · farther", K_GLASSES_NEARER, K_GLASSES_FARTHER, DESK_ROWS | NOT_HOST},
     {"Arrange the space, and back", K_ARRANGE, K_COUNT, GLOBAL_ROWS},
     {"The window used last in or out", K_ADD_WINDOW, K_COUNT, GLOBAL_ROWS},
+    {"Close what the cursor is on, display and all", K_CLOSE, K_COUNT, GLOBAL_ROWS},
     {"Recenter (face your front)", K_RECENTER, K_COUNT, GLOBAL_ROWS},
     {"Calibrate (glasses lying still)", K_CALIBRATE, K_COUNT, GLOBAL_ROWS},
     {"Angle grid", K_GRID, K_COUNT, GLOBAL_ROWS},
@@ -2191,6 +2469,8 @@ static const KeyRow KEY_ROWS[] = {
 #define LP_TOP 168
 #define LP_ROW 74
 #define LP_SHOWN 6
+#define SP_W 1180
+#define SP_H 790
 
 static int shown_row(int k) { return !(KEY_ROWS[k].where & NOT_HOST) || !host_render; }
 
@@ -2246,10 +2526,12 @@ static void list_layouts(void) {
                     sv->monitors++;
                     continue;
                 }
-                sv->windows++;
+                if (it.kind == VIRTUAL) sv->monitors++;
+                else sv->windows++;
                 char one[96], at[24] = "";
                 if (it.scale != 1) snprintf(at, sizeof at, " at %.4g×", it.scale);
-                snprintf(one, sizeof one, "%s%.40s %d×%d%s", sv->apps[0] ? " · " : "", it.cls[0] ? it.cls : "window", it.px_w, it.px_h, at);
+                snprintf(one, sizeof one, "%s%.40s %d×%d%s", sv->apps[0] ? " · " : "",
+                         it.kind == VIRTUAL ? "virtual monitor" : it.empty ? "empty" : it.cls[0] ? it.cls : "window", it.px_w, it.px_h, at);
                 size_t used = strlen(sv->apps);
                 if (used + strlen(one) < sizeof sv->apps) snprintf(sv->apps + used, sizeof sv->apps - used, "%s", one);
                 else if (used + 6 < sizeof sv->apps && !strstr(sv->apps, " …")) snprintf(sv->apps + used, sizeof sv->apps - used, " …");
@@ -2303,7 +2585,7 @@ static void save_named(const char *name, const char *path) {
     rename(tmp, file);
     list_layouts();
     int monitors = 0, windows = 0;
-    for (int i = 0; i < item_count; i++) items[i].kind == OUTPUT ? monitors++ : windows++;
+    for (int i = 0; i < item_count; i++) items[i].kind == WINDOW ? windows++ : monitors++;
     char t[200];
     snprintf(t, sizeof t, "Saved “%.40s”: %d monitor%s, %d window%s", clean, monitors, monitors == 1 ? "" : "s", windows, windows == 1 ? "" : "s");
     app_toast(t);
@@ -2353,12 +2635,14 @@ static void open_saved(int index) {
     for (int k = 0; k < n; k++) {
         of[k] = -1;
         for (int i = 0; i < item_count && of[k] < 0; i++)
-            if (!taken[i] && items[i].kind == want[k].kind && !strcmp(items[i].key, want[k].key)) of[k] = i, taken[i] = 1;
+            if (!taken[i] && items[i].kind == want[k].kind && items[i].empty == want[k].empty && !strcmp(items[i].key, want[k].key))
+                of[k] = i, taken[i] = 1;
     }
     for (int pass = 0; pass < 2; pass++)
         for (int k = 0; k < n; k++)
             for (int i = 0; i < item_count && of[k] < 0 && want[k].kind == WINDOW && want[k].cls[0]; i++)
-                if (!taken[i] && items[i].kind == WINDOW && !strcmp(items[i].cls, want[k].cls) && (pass || !strcmp(items[i].title, want[k].title)))
+                if (!taken[i] && items[i].kind == WINDOW && !items[i].empty && !strcmp(items[i].cls, want[k].cls) &&
+                    (pass || !strcmp(items[i].title, want[k].title)))
                     of[k] = i, taken[i] = 1;
     uint64_t now = now_ns();
     for (int k = 0; k < n; k++)
@@ -2490,9 +2774,11 @@ static void panel_open(int kind) {
     if (kind == P_KEYS) {
         int left = panel_rows(DESK_ROWS), right = panel_rows(GLOBAL_ROWS) + panel_rows(TUNING_ROWS) + 2;
         panel_w = KP_W, panel_h = KP_TOP + 40 + (left > right ? left : right) * KP_ROW + 90;
-    } else {
+    } else if (kind == P_LAYOUTS) {
         list_layouts();
         panel_w = LP_W, panel_h = LP_H;
+    } else {
+        panel_w = SP_W, panel_h = SP_H;
     }
     // Where the viewer looks, a panel pixel to a glasses pixel there.
     float g[3], per_degree = (float)view_w / (2 * atanf(app_tan_x()) * DEG);
@@ -2503,7 +2789,7 @@ static void panel_open(int kind) {
     panel_item.shape = (float)panel_w / (float)panel_h;
     menu_rows = 0;
     set_cursor_dir(g);
-    printf("panel: %s\n", kind == P_KEYS ? "keys" : "layouts");
+    printf("panel: %s\n", kind == P_KEYS ? "keys" : kind == P_LAYOUTS ? "layouts" : "settings");
 }
 
 static void panel_close(void) {
@@ -2575,6 +2861,37 @@ static void panel_press(void) {
     case H_NEW: start_typing(); break;
     case H_NAME_SAVE: save_typed(); break;
     case H_NAME_CANCEL: stop_typing(); break;
+    case H_PLACE:
+        place_at_cursor = index == 0;
+        save_settings();
+        app_toast(place_at_cursor ? "New things go where the cursor is (while arranging)" : "New things go where you look");
+        break;
+    case H_RES:
+    case H_SCALE: {
+        Shape *sh = (index >> 4) ? &new_virtual : &new_window;
+        if (kind == H_RES) {
+            sh->w = RESOLUTIONS[index & 15].w, sh->h = RESOLUTIONS[index & 15].h;
+            sh->scale = clean_scale(sh->w, sh->h, sh->scale);
+        } else {
+            float stops[MAX_STOPS];
+            int n = scale_stops(sh->w, sh->h, stops), at = 0;
+            for (int k = 0; k < n; k++)
+                if (fabsf(stops[k] - sh->scale) < fabsf(stops[at] - sh->scale)) at = k;
+            at = (index & 1) ? (at + 1 < n ? at + 1 : at) : (at > 0 ? at - 1 : 0);
+            if (n) sh->scale = stops[at];
+        }
+        save_settings();
+        char t[200];
+        snprintf(t, sizeof t, "A new %s: %d × %d at %.4g×, laid out in %d × %d", (index >> 4) ? "virtual monitor" : "window's display", sh->w, sh->h,
+                 sh->scale, (int)roundf((float)sh->w / sh->scale), (int)roundf((float)sh->h / sh->scale));
+        app_toast(t);
+        break;
+    }
+    case H_CLOSE_APPS:
+        close_moves_apps = index == 1;
+        save_settings();
+        app_toast(close_moves_apps ? "Closing a virtual monitor moves its apps to your monitor" : "Closing a virtual monitor closes its apps");
+        break;
     }
 }
 
@@ -2659,9 +2976,9 @@ static void draw_keys_panel(void) {
 
 static void draw_layouts_panel(void) {
     p_title("<b>Layouts</b>");
-    p_text("<span foreground='#c8d0e0'>The space as it is now, kept under a name: its monitors and windows, where each one is, each "
-           "window's resolution and scale, and the zoom, around the front you face when you recenter. Opening one puts it back: windows "
-           "come from the open ones, or their apps are started.</span>",
+    p_text("<span foreground='#c8d0e0'>The space as it is now, kept under a name: its monitors, virtual monitors, windows and empty "
+           "displays, where each one is, each one's resolution and scale, and the zoom, around the front you face when you recenter. "
+           "Opening one puts it back: windows come from the open ones, or their apps are started.</span>",
            17, 28, 82, panel_w - 56);
     float y = LP_TOP;
     const float dim[4] = {0.12f, 0.13f, 0.17f, 1};
@@ -2718,6 +3035,62 @@ static void draw_layouts_panel(void) {
     p_text(foot, 16, 28, (float)panel_h - 70, panel_w - 56);
 }
 
+/** One of the settings' shapes: its resolution chips and its scale, at [y]; [which] 0 a window's, 1 a
+ * virtual monitor's. */
+static void draw_shape_setting(const Shape *sh, int which, float y) {
+    float x = 28, w = ((float)panel_w - 56 - (RESOLUTION_COUNT - 1) * 10) / RESOLUTION_COUNT;
+    for (int k = 0; k < RESOLUTION_COUNT; k++, x += w + 10) {
+        char t[160];
+        int on = sh->w == RESOLUTIONS[k].w && sh->h == RESOLUTIONS[k].h;
+        snprintf(t, sizeof t, "<b>%d × %d</b>\n<span size='85%%' foreground='%s'>%s</span>", RESOLUTIONS[k].w, RESOLUTIONS[k].h,
+                 on ? "#e8f4ff" : "#a8b0c0", RESOLUTIONS[k].note);
+        p_button(t, x, y, w, 56, HIT(H_RES, which << 4 | k), on);
+    }
+    y += 72;
+    p_text("Scale", 19, 28, y + 9, 0);
+    p_button("<b>−</b>", 104, y, 48, 40, HIT(H_SCALE, which << 4 | 0), 0);
+    char t[160];
+    snprintf(t, sizeof t, "<b>%.4g×</b>", sh->scale);
+    const Label *l = label_box(t, 21, 0, 0);
+    if (l) draw_label_px(pm, l, roundf(104 + 48 + 50 - (float)l->w / 2), y + 20 - (float)l->h / 2, 1);
+    p_button("<b>+</b>", 252, y, 48, 40, HIT(H_SCALE, which << 4 | 1), 0);
+    snprintf(t, sizeof t, "<span foreground='#a8b0c0'>its windows lay out in %d × %d   (%s)</span>", (int)roundf((float)sh->w / sh->scale),
+             (int)roundf((float)sh->h / sh->scale), sh->scale > 1 ? "bigger text" : sh->scale < 1 ? "more room" : "a point a pixel");
+    p_text(t, 18, 324, y + 10, 0);
+}
+
+static void draw_settings_panel(void) {
+    p_title("<b>Settings</b>");
+    p_text("<span foreground='#c8d0e0'>Where new things go, and the resolution and scale they're made at. Something already in the space: "
+           "right click it for its own.</span>",
+           17, 28, 82, panel_w - 56);
+    char t[300];
+    float y = 140, half = ((float)panel_w - 56 - 12) / 2;
+    snprintf(t, sizeof t, "<b><span foreground='#4fc3f7'>New things go</span></b>   <span foreground='#a8b0c0'>%s, %s, %s, %s while arranging</span>",
+             kt(K_ADD_EMPTY), kt(K_ADD_VIRTUAL), kt(K_ADD_MONITOR), kt(K_ADD_LAST_WINDOW));
+    p_text(t, 19, 28, y, 0);
+    p_button("Where the cursor is", 28, y + 36, half, 44, HIT(H_PLACE, 0), place_at_cursor);
+    p_button("Where you look", 28 + half + 12, y + 36, half, 44, HIT(H_PLACE, 1), !place_at_cursor);
+    y += 110;
+    snprintf(t, sizeof t, "<b><span foreground='#4fc3f7'>A window's new display</span></b>   <span foreground='#a8b0c0'>%s, %s, %s</span>",
+             kt(K_ADD_LAST_WINDOW), kt(K_ADD_WINDOW), kt(K_ADD_EMPTY));
+    p_text(t, 19, 28, y, 0);
+    draw_shape_setting(&new_window, 0, y + 36);
+    y += 176;
+    snprintf(t, sizeof t, "<b><span foreground='#4fc3f7'>A new virtual monitor</span></b>   <span foreground='#a8b0c0'>%s</span>", kt(K_ADD_VIRTUAL));
+    p_text(t, 19, 28, y, 0);
+    draw_shape_setting(&new_virtual, 1, y + 36);
+    y += 176;
+    snprintf(t, sizeof t, "<b><span foreground='#4fc3f7'>Closing a virtual monitor</span></b>   <span foreground='#a8b0c0'>%s with the cursor on it</span>",
+             kt(K_CLOSE));
+    p_text(t, 19, 28, y, 0);
+    p_button("Closes its apps too", 28, y + 36, half, 44, HIT(H_CLOSE_APPS, 0), !close_moves_apps);
+    p_button("Moves its apps to your monitor", 28 + half + 12, y + 36, half, 44, HIT(H_CLOSE_APPS, 1), close_moves_apps);
+    p_text("<span foreground='#a8b0c0'>A window's display closes with its app (an app asking to save goes to your monitor instead). "
+           "Kept in ~/.config/xreal-desk/settings.</span>",
+           16, 28, (float)panel_h - 62, panel_w - 56);
+}
+
 /** The panel's picture, drawn again (its hover, the keys, the names change as it's used). */
 static void panel_render(void) {
     GLint prev, vp[4];
@@ -2751,7 +3124,8 @@ static void panel_render(void) {
     p_rect(3, 3, (float)panel_w - 6, (float)panel_h - 6, back);
     hit_count = 0;
     if (panel_kind == P_KEYS) draw_keys_panel();
-    else draw_layouts_panel();
+    else if (panel_kind == P_LAYOUTS) draw_layouts_panel();
+    else draw_settings_panel();
     glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
     glViewport(vp[0], vp[1], vp[2], vp[3]);
     glBindTexture(GL_TEXTURE_2D, panel_tex);
@@ -2775,6 +3149,9 @@ void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *stat
     if (testing) snprintf(binds_path, sizeof binds_path, "%s/xdesk.binds", state_dir);
     else snprintf(binds_path, sizeof binds_path, "%s/xdesk.binds", runtime ? runtime : "/tmp");
     keys_init(keys_path, binds_path);
+    if (config) snprintf(settings_path, sizeof settings_path, "%s/xreal-desk/settings", config);
+    else snprintf(settings_path, sizeof settings_path, "%s/.config/xreal-desk/settings", user_home ? user_home : ".");
+    load_settings();
     sky_prog = program(SKY_VERTEX, SKY_FRAGMENT);
     u_sky_rot = glGetUniformLocation(sky_prog, "headToWorld"), u_sky_tan = glGetUniformLocation(sky_prog, "tanXY");
     u_sky_grid = glGetUniformLocation(sky_prog, "grid"), u_sky_phase = glGetUniformLocation(sky_prog, "phase");
@@ -2943,14 +3320,22 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             order[k] = order[k - 1], order[k - 1] = t;
         }
     int busy = mode == ARRANGE ? (drag == MOVE || drag == RESIZE ? drag_item : menu_rows ? menu_item : hover) : -1;
+    int cursor_on_blank = -1;
     for (int k = 0; k < item_count; k++) {
         int i = order[k];
         Item *it = &items[i];
         if (it->dormant) continue;
         if (i == busy) draw_surface(world, it, it->distance * tanf(0.2f / DEG) / zoom, 1, ACCENT, 0);
-        if (it->tex) {
+        // An empty display shows what's opened over it (a launcher, a menu), else its own picture.
+        const HyprMonitor *dm = it->vacant && it->disp[0] ? monitor_named(it->disp) : NULL;
+        if (it->vacant && !(dm && dm->layer_up && it->tex)) {
+            draw_blank(world, it, "Empty", "<span foreground='#9aa0aa'>put the cursor here and open an app</span>");
+            if (mode == USE && desk_item == i) cursor_on_blank = i;
+        } else if (it->tex) {
             glBindTexture(GL_TEXTURE_2D, it->tex);
             draw_surface(world, it, 0, 0, NULL, (float)it->bgr);
+        } else if (it->kind == VIRTUAL) {
+            draw_blank(world, it, "Virtual monitor", "<span foreground='#9aa0aa'>opening…</span>");
         } else {
             static const float WAITING[4] = {0.11f, 0.11f, 0.13f, 1};
             draw_surface(world, it, 0, 1, WAITING, 0);
@@ -2959,7 +3344,7 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             // Where it's grabbed to size it: its outline thicker along each corner, and along the
             // middle of a free shape's sides; thicker and brighter under the cursor, or dragged.
             static const float LIT[4] = {0.75f, 0.92f, 1, 1};
-            int free_shape = it->kind == WINDOW && it->free_shape;
+            int free_shape = has_display(it) && it->free_shape;
             int held_corner = drag == RESIZE && drag_sx && drag_sy ? (drag_sx > 0) | (drag_sy < 0) << 1 : -1;
             int held_side = drag == RESIZE && !(drag_sx && drag_sy) ? (drag_sx < 0 ? LEFT : drag_sx > 0 ? RIGHT : drag_sy > 0 ? TOP : BOTTOM) : -1;
             Surface sf;
@@ -2985,6 +3370,17 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             }
         }
     }
+    // The real cursor on an empty display, which shows nothing of its own (the cursor neither).
+    if (cursor_on_blank >= 0 && cursor_ok && rect_has(&items[cursor_on_blank], cursor_x, cursor_y)) {
+        float p[3], x, y, q[4][3];
+        point_on(&items[cursor_on_blank], desk_u, desk_v, p);
+        for (int c = 0; c < 3; c++) p[c] -= eye[c];
+        norm3(p);
+        if (project(p, &x, &y)) {
+            pixel_corners(x - 7, y - 7, 14, 14, q);
+            draw_quad(screen, q, 3, NULL, 0);
+        }
+    }
     // The open panel, over everything in the space.
     if (panel_kind && mode == ARRANGE) {
         glBindTexture(GL_TEXTURE_2D, panel_tex);
@@ -2992,13 +3388,28 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
     }
     // What's in the space and where, by each item, while arranging.
     if (mode == ARRANGE) {
+        // The panel's box on the picture (none if it isn't open, or not all in view).
+        float panel_box[4] = {1, 1, 0, 0};
+        for (int c = 0; panel_kind && c < 4; c++) {
+            float p[3], x, y;
+            point_on(&panel_item, (float)(c & 1), (float)(c >> 1), p);
+            for (int k = 0; k < 3; k++) p[k] -= eye[k];
+            norm3(p);
+            if (!project(p, &x, &y)) {
+                panel_box[0] = 1, panel_box[2] = 0;
+                break;
+            }
+            if (!c) panel_box[0] = panel_box[2] = x, panel_box[1] = panel_box[3] = y;
+            panel_box[0] = fminf(panel_box[0], x), panel_box[1] = fminf(panel_box[1], y);
+            panel_box[2] = fmaxf(panel_box[2], x), panel_box[3] = fmaxf(panel_box[3], y);
+        }
         for (int i = 0; i < item_count; i++) {
             Item *it = &items[i];
             if (it->dormant) continue;
             char *name = g_markup_escape_text(it->name[0] ? it->name : it->key, -1), markup[512], extra[96] = "", turned[96] = "";
-            if (it->kind == WINDOW && it->disp_state != DISPLAY_OPEN) snprintf(extra, sizeof extra, "  <span foreground='#f0b060'>(getting its display)</span>");
-            else if (it->kind == WINDOW && it->scale != 1) snprintf(extra, sizeof extra, " · %d×%d at %.4g×", it->px_w, it->px_h, it->scale);
-            else if (it->kind == WINDOW) snprintf(extra, sizeof extra, " · %d×%d", it->px_w, it->px_h);
+            if (has_display(it) && it->disp_state != DISPLAY_OPEN) snprintf(extra, sizeof extra, "  <span foreground='#f0b060'>(getting its display)</span>");
+            else if (has_display(it) && it->scale != 1) snprintf(extra, sizeof extra, " · %d×%d at %.4g×", it->px_w, it->px_h, it->scale);
+            else if (has_display(it)) snprintf(extra, sizeof extra, " · %d×%d", it->px_w, it->px_h);
             if (it->turn != 0 || it->tilt != 0 || it->roll != 0)
                 snprintf(turned, sizeof turned, " · turned %.0f° tilted %.0f° rolled %.0f°", it->turn, it->tilt, it->roll);
             snprintf(markup, sizeof markup, "<b>%.60s</b>  %.2f m · %.0f°%s%s%s", name, it->distance, degrees_wide(it), it->curved ? " · curved" : "",
@@ -3009,7 +3420,11 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             point_on(it, 0.5f, 0, top);
             for (int c = 0; c < 3; c++) top[c] -= eye[c];
             norm3(top);
-            if (l && project(top, &x, &y)) draw_label_px(screen, l, x - (float)l->w / 2, y - (float)l->h - 6, i == busy ? 1 : 0.75f);
+            if (!l || !project(top, &x, &y)) continue;
+            float lx = x - (float)l->w / 2, ly = y - (float)l->h - 6;
+            // Not over the open panel, which is over everything else.
+            if (lx < panel_box[2] && lx + (float)l->w > panel_box[0] && ly < panel_box[3] && ly + (float)l->h > panel_box[1]) continue;
+            draw_label_px(screen, l, lx, ly, i == busy ? 1 : 0.75f);
         }
         // The menu, hung where it was opened.
         float ax, ay;
@@ -3078,11 +3493,12 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
         snprintf(markup, sizeof markup,
                  "<b>Arranging</b>   %s\n"
                  "<span size='80%%' foreground='#a8b0c0'>drag: move · corner: size · right click: resolution, scale, curve · %s %s: nearer, farther · %s %s: zoom\n"
-                 "%s %s turn · %s %s tilt · %s %s roll · %s square · %s curve · %s out · %s monitor · %s window\n"
-                 "%s: move everything · %s: center it · %s: layouts · %s: keys · double click, Esc or %s: back to using it</span>",
+                 "%s %s turn · %s %s tilt · %s %s roll · %s square · %s curve · %s out · %s close\n"
+                 "%s monitor · %s window · %s empty display · %s virtual monitor · %s: move everything · %s: center it\n"
+                 "%s: layouts · %s: keys · %s: settings · double click, Esc or %s: back to using it</span>",
                  state, kt(K_NEARER), kt(K_FARTHER), kt(K_ZOOM_IN), kt(K_ZOOM_OUT), kt(K_TURN_LEFT), kt(K_TURN_RIGHT), kt(K_TILT_UP), kt(K_TILT_DOWN),
-                 kt(K_ROLL_LEFT), kt(K_ROLL_RIGHT), kt(K_SQUARE), kt(K_CURVE), kt(K_TAKE_OUT), kt(K_ADD_MONITOR), kt(K_ADD_LAST_WINDOW), kt(K_MOVE_ALL),
-                 kt(K_CENTER_ALL), kt(K_LAYOUTS), kt(K_KEYS), kt(K_ARRANGE));
+                 kt(K_ROLL_LEFT), kt(K_ROLL_RIGHT), kt(K_SQUARE), kt(K_CURVE), kt(K_TAKE_OUT), kt(K_CLOSE), kt(K_ADD_MONITOR), kt(K_ADD_LAST_WINDOW),
+                 kt(K_ADD_EMPTY), kt(K_ADD_VIRTUAL), kt(K_MOVE_ALL), kt(K_CENTER_ALL), kt(K_LAYOUTS), kt(K_KEYS), kt(K_SETTINGS), kt(K_ARRANGE));
         draw_label_px(screen, label(markup, 20, 0), left, top, 0.9f);
     }
     if (now_ns() < toast_until && toast_text[0]) {
@@ -3095,9 +3511,9 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
 void app_quit(void) {
     // The windows back onto the monitors, each where it came from.
     for (int i = 0; i < item_count; i++)
-        if (items[i].kind == WINDOW && items[i].disp[0]) {
+        if (has_display(&items[i]) && items[i].disp[0]) {
             if (items[i].cap) capture_stop(items[i].cap), items[i].cap = NULL;
-            displays_close(items[i].disp, items[i].present ? items[i].address : "", items[i].home_ws);
+            displays_close(items[i].disp, items[i].present && !items[i].empty ? items[i].address : "", items[i].home_ws, 0);
         }
     displays_close_all();
     if (dirty) save_layout();

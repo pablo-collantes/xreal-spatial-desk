@@ -20,10 +20,11 @@
 // calibrate (the glasses lying still on the desk), pacing, headlock (tracking off: a head-locked
 // test), predict+, predict- (1 ms; the stabilizer's tau while it's on), catch+, catch- (its catch-up,
 // a degree), relearn (the head's axes), grid, 6dof, stab-on, stab-off, quit, and the space's:
-// arrange, add-window, add-monitor, zoom-reset, toast <text>. Hyprland sends them from the keys the
-// user chose (keys.c: xdesk writes them out, desk.py binds them); in xdesk's own window, which has
-// the keyboard while arranging, the same keys work too, and Ctrl+Q quits, - and = move the late
-// pacing's margin by 0.5 ms. Stats go to stdout every 2 s; each change is shown in view for 3 s.
+// arrange, add-window, close (the window or virtual monitor the cursor is on, display and all),
+// add-monitor, zoom-reset, toast <text>. Hyprland sends them from the keys the user chose (keys.c:
+// xdesk writes them out, desk.py binds them); in xdesk's own window, which has the keyboard while
+// arranging, the same keys work too, and Ctrl+Q quits, - and = move the late pacing's margin by
+// 0.5 ms. Stats go to stdout every 2 s; each change is shown in view for 3 s.
 //
 // With the glasses' stabilizer on (desk.py --stabilizer, or stab-on), the X1 eases its picture
 // toward the head by itself; xdesk then draws from that eased pose (see STAB) and [ ] tune its

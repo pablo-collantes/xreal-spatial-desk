@@ -99,6 +99,8 @@ int hypr_monitors(HyprMonitor *out, int cap) {
             out[n].workspace = atoi(v);
         } else if ((v = field(line, "special workspace"))) {
             out[n].special = atoi(v);
+        } else if ((v = field(line, "focused"))) {
+            out[n].focused = !strncmp(v, "yes", 3);
         } else if ((v = field(line, "reserved"))) {
             sscanf(v, "%*d %d", &out[n].reserved_top);
         } else if ((v = field(line, "scale"))) {
@@ -109,6 +111,43 @@ int hypr_monitors(HyprMonitor *out, int cap) {
     }
     free(buf);
     return n + 1;
+}
+
+/** A layer that's always there, under or beside what's opened over it. */
+static int always_there(const char *ns) {
+    size_t n = strlen(ns);
+    return (n >= 3 && !strcmp(ns + n - 3, "bar")) || (n >= 5 && !strcmp(ns + n - 5, "-dock")) || strstr(ns, "background") ||
+           strstr(ns, "wallpaper") || strstr(ns, "notification");
+}
+
+int hypr_layers_up(HyprMonitor *m, int n) {
+    enum { SIZE = 65536 };
+    char *buf = malloc(SIZE);
+    if (request("layers", buf, SIZE) <= 0) {
+        free(buf);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) m[i].layer_up = 0;
+    HyprMonitor *at = NULL;
+    int level = 0;
+    for (char *line = buf, *next; line && *line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        char name[32];
+        const char *ns;
+        if (sscanf(line, "Monitor %31[^:]:", name) == 1) {
+            at = NULL;
+            for (int i = 0; i < n; i++)
+                if (!strcmp(m[i].name, name)) at = &m[i];
+        } else if (sscanf(line, " Layer level %d", &level) == 1) {
+        } else if (at && level >= 2 && (ns = strstr(line, "namespace: "))) {
+            char space[96];
+            snprintf(space, sizeof space, "%.*s", (int)strcspn(ns + 11, ","), ns + 11);
+            if (!always_there(space)) at->layer_up = 1;
+        }
+    }
+    free(buf);
+    return 0;
 }
 
 int hypr_windows(HyprWindow *out, int cap) {
@@ -170,6 +209,12 @@ int hypr_ask(const char *req) {
     return 0;
 }
 
+int hypr_repl(const char *lua, char *out, int cap) {
+    char req[2048];
+    snprintf(req, sizeof req, "repl %s", lua);
+    return request(req, out, cap);
+}
+
 int hypr_dispatch(const char *lua) {
     char req[1024];
     snprintf(req, sizeof req, "dispatch %s", lua);
@@ -191,5 +236,11 @@ void hypr_move_cursor(int x, int y) {
 void hypr_focus_window(const char *address) {
     char lua[96];
     snprintf(lua, sizeof lua, "hl.dsp.focus({ window = \"address:%s\" })", address);
+    hypr_dispatch(lua);
+}
+
+void hypr_focus_monitor(const char *name) {
+    char lua[96];
+    snprintf(lua, sizeof lua, "hl.dsp.focus({ monitor = \"%.31s\" })", name);
     hypr_dispatch(lua);
 }

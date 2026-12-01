@@ -28,6 +28,7 @@ phone, no cloud.
 | Monitors mirrored; windows moved onto displays of their own, fullscreen there; arranged with the mouse | Works |
 | Turn, tilt and roll each display; zoom the whole space | Works |
 | Your own keys (a panel in the room), saved layouts, each window's resolution and scale | Works |
+| Empty displays (closing an app leaves its display; the next app opened there fills it), virtual monitors with a desktop of their own, a settings panel | Works. Virtual monitors are the least tested |
 | Only the displays are seen: the space behind them is black, which the glasses don't light | Works |
 | Head tracking | 3DoF from the glasses' IMU. The magnetometer holds yaw (its offset learned from ordinary head turns), and the gyro's offset follows the factory's temperature table. **Works** on the 1S |
 | The older path, xdesk warping by itself (90 or 120 Hz, no `--lsr`) | Works on the One and the 1S, with some judder. `--lsr` replaces it |
@@ -86,7 +87,8 @@ While arranging (**Alt+Q**):
 | Wheel, middle click | zooms the whole space; back to 1x |
 | Ctrl+drag / A | moves everything together / centers everything where you look |
 | C / Del / M / W | curve or flatten / take out / add a monitor / add the window used last |
-| L / K | saved layouts / keys |
+| Alt+A / Alt+M | add an empty display for an app / add a virtual monitor |
+| L / K / S | saved layouts / keys / settings |
 
 From any window, while the desk runs:
 
@@ -95,8 +97,13 @@ From any window, while the desk runs:
 | Alt+Shift+R | recenter: face your usual front and press it. Two presses a minute or two apart also teach the tracker its drift |
 | Alt+Shift+C | calibrate the gyro: glasses lying still on the desk for 4 s |
 | Alt+Shift+W | the window you used last into the space, or back onto your monitors |
+| Alt+W | close what the cursor is on: an app and its display, or a virtual monitor and its apps |
 | Alt+Shift+G | an angle grid behind the displays, as a reference while placing them |
 | Alt+Shift+X | quit |
+
+**Settings (S)** sets where new things go (the cursor, or where you look), the resolution and scale
+of new displays and virtual monitors (1920×1200 at 1.5× to start), and whether closing a virtual
+monitor closes its apps or moves them to your monitor. They are kept in `~/.config/xreal-desk/settings`.
 
 Positions, sizes, angles and the zoom are saved in `~/.local/state/xreal-desk/layout`. The
 next run puts them back. **Layouts (L)** keep the space under a name to open again later: what's
