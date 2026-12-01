@@ -17,10 +17,12 @@ enum { DISPLAY_NONE, DISPLAY_OPENING, DISPLAY_OPEN, DISPLAY_FAILED };
 /** Starts the thread; first it takes back what an earlier run left (outputs named XDESK-*). */
 void displays_start(void);
 /** A new display for [s]'s window: the real monitors pinned where they are (once), the output
- * made, the window moved onto it (it fills it, under the display's bar). */
+ * made, the window moved onto it and made fullscreen there (it fills it; the bar fades out). */
 void displays_open(const DisplaySpec *s);
 /** A new size, scale or place for an open display. */
 void displays_update(const DisplaySpec *s);
+/** The window on display [name] fullscreen again (it left that). */
+void displays_fill(const char *name, const char *address);
 /** The window back to workspace [home_ws] (0: the first monitor's), the output removed. */
 void displays_close(const char *name, const char *address, int home_ws);
 /** Every display closed before this returns (exit). */

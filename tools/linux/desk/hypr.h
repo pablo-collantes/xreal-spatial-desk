@@ -28,6 +28,7 @@ typedef struct {
     int workspace, monitor;
     int mapped, hidden, focus_history; // focus_history 0 = focused now, 1 = the one before, ...
     int visible;          // Hyprland's flag, which is 1 on hidden workspaces too: see the monitors' workspaces
+    int fullscreen;       // as Hyprland holds it: 0 no, 1 maximized, 2 fullscreen
 } HyprWindow;
 
 /** 0 if Hyprland's socket was found (HYPRLAND_INSTANCE_SIGNATURE, or the newest instance). */

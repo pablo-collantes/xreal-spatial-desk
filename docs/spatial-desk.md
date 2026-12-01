@@ -30,7 +30,7 @@ These are the defaults: **K** while arranging opens the keys panel, which change
 
 | Do | What it does |
 |---|---|
-| Drag an item, or a corner | moves it around you (up to 80 degrees up or down), or resizes it |
+| Drag an item, or a corner | moves it around you (up to 80 degrees up or down), or resizes it (the outline is thicker at the corners) |
 | Right click | its menu: resolution, scale (a slider), curve, square to you, take out |
 | Shift+wheel | brings it nearer or pushes it away |
 | ← → / ↑ ↓ / Q E | turns it about its own up, tilts it about its own right, rolls it |
@@ -57,7 +57,8 @@ The next run puts them back.
   moves what's already there into place and sends windows not in it back to the monitors. Its
   windows come from the open ones (the same window, else the same app). An app with none open is
   started from its desktop entry, and its window goes into place when it appears (within 30 s).
-  Kept in `~/.local/state/xreal-desk/layouts/`.
+  The panel lists each layout's windows with their resolution and scale. Kept in
+  `~/.local/state/xreal-desk/layouts/`.
 - **Resolution and scale (right click on a window).** Resolution: 720p, 1080p, 1920×1200, 1440p,
   2560×1600, 3440×1440, 4K, or free (drag its corners and sides). The window keeps its width in the
   room; its height follows the shape. Scale: a slider from 0.5× to 3× with a tick at each scale the
@@ -65,7 +66,8 @@ The next run puts them back.
   turn the wheel over it.
 
 Outside arrange mode the mouse works normally. The real cursor moves across the monitors and
-windows in the space, from one item to the next across the gap between them.
+windows in the space, from one item to the next across the gap between them. A window in the space
+fills its display to the edges: Hyprland holds it fullscreen there, so the bar doesn't show.
 
 ## What we set out to do
 
@@ -345,6 +347,89 @@ How:
 
 Result in the glasses (the user's words): "it works."
 
+### 8. Windows fill their displays, slimmer corners, the magnetometer holds yaw, the gyro's offset follows temperature (`desk/displays.c`, `desk/app.c`, `desk/mag.c`, `desk/xdesk.c`)
+
+Asked for next:
+- Layouts that keep each window's resolution and scale.
+- Windows fullscreen on their displays, with no bar along the top.
+- Corners that are the outline, padded, instead of big squares.
+- The magnetometer fix for the yaw drift.
+- Then the factory's temperature table for the gyro's offset.
+
+How:
+- **Layouts already kept resolution and scale;** now it's proven and shown. Each saved window line
+  has its pixels and scale (scale now to 4 digits). The layouts panel lists each layout's windows
+  as "class 1920×1080 at 1.5×".
+- **Fullscreen for Hyprland only.** displays.c moves the window onto its display, then sets
+  `fullscreen_state` to internal 2, client 0: the window fills the output, and the app isn't told,
+  so a browser keeps its tabs. Omarchy's bar (quickshell, top layer) fades out over a window held
+  fullscreen (`underFullscreen` in its `Bar.qml`). If the window leaves fullscreen, xdesk puts it
+  back after 1.5 s, three times at most. The cursor's bar strip at a display's top is then 0.
+- **Corners:** the outline (0.2°) thickens to 0.42° in an L along each corner, outside the picture,
+  2.2° long each way (the grab distance). Under the cursor or dragged: 0.55° and brighter. A free
+  shape's sides get a padded middle the same way.
+- **The magnetometer** (report 0x04 on 52998: 400 Hz, µT at body offset 0x34):
+  - **Not calibrated at the factory:** `mag_bias` is 0. The glasses' own parts add a field that turns
+    with the head, about as strong as the Earth's.
+  - **Its axes are the gyro's turned.** The factory's `gyro_q_mag` is (−0.5, −0.5, 0.5, 0.5).
+  - **The offset is learned from ordinary head turns, with no figure eight.** In each pose the gyro
+    gives R, and the room's field F is the same in every pose. So a reading is b + (R P)ᵀ F, which
+    is linear in b and F for each of the 24 square mountings P. Least squares over the last minute
+    (25 readings a second), every 2 s.
+  - **When a fit is accepted:**
+    - The poses turned at least ±25° one way and ±9° another.
+    - The field's misfit is under 4 µT.
+    - The heading spreads under 2.5° over the poses.
+    - A mounting is taken once it fits clearly better than every other.
+  - **Then it holds a heading.** The heading over 5 s is taken when the world is set (the start, a
+    recenter). The world is turned toward it, at most 0.15°/s, by a PI loop that also learns the
+    gyro's offset about up.
+  - **Readings are left out** when they're more than 10% off in strength, 5° off in dip, or 20° off
+    in heading (a phone, a speaker), and the fit doesn't learn from them. Ten seconds of that and
+    the heading is taken again.
+  - **While it holds,** a recenter's turn is the viewer's, so it isn't learned from as drift.
+  - **Kept** in `~/.local/state/xreal-desk/magnetometer-1s`, so the next run holds from its first
+    5 s. It's checked again as the head turns, and dropped after 30 s of not fitting.
+- **The gyro's offset follows temperature** (`--gyro-temp`, from the factory's
+  `gyro_bias_temp_data`):
+  - The table gives the offset at each degree from 24 to 43 °C. On the 1S it moves about 0.05°/s
+    from 30 to 40 °C, the size of the drift seen while the glasses warm up.
+  - The table's own values aren't the stream's offset (kevindurb measured the One's X 0.27°/s
+    apart). So only its change is used: the offset xdesk measured (on the desk, held still, set
+    down, or learned at a recenter) at the temperature then, moved by the table's change to the
+    temperature now.
+  - The temperature is the IMU record's float at 0x40 (as xr-tools reads it), smoothed over 5 s. The
+    table is interpolated, and its end values are used outside it.
+  - `gyro-bias-1s` now keeps the temperature its offset was measured at. An older file without one
+    takes the first reading's.
+  - Whatever is left, the magnetometer's loop takes up.
+- **Checked:**
+  - Offscreen:
+    - A window saved at 1920×1080 and 1.5×, changed to 720p and 1.25×, then "Work" opened: back to
+      1920×1080 and 1.5×.
+    - The corners drawn, hovered and dragged.
+  - In a simulation (`mag.c` alone, a made-up head turning ±35° and nodding ±12°, the gyro drifting
+    0.05°/s, an offset of (−24, 12, 30) µT, 0.5 µT of noise):
+    - The mounting found matches `gyro_q_mag` read as a JPL quaternion.
+    - The offset was learned to within 0.25 µT.
+    - The room held within 1.5° for 8 minutes, against 22° without it.
+    - A phone set by the glasses for 6 s was left out.
+    - A second run holds from the saved file at once.
+  - Against the 1S's own table, with no glasses: the interpolation matches its steps. A stored
+    offset at 30 °C, then a minute at 40 °C, gives the offset plus the table's change from 30 to
+    40, to the sixth decimal. Measured again at 40, it's the measurement.
+- **In the glasses** (the 1S, from the `magnetometer-1s` it saved):
+  - The mounting it found is `gyro_q_mag` read as a JPL quaternion, as in the simulation.
+  - Its own offset: (25.4, −22.3, −23.5) µT. The room's field: 48.5 µT, 58° below the horizon.
+- **What to watch:**
+  - The stats line goes from `mag learning: turned …%, tilted …%` to `mag holds yaw`, and a toast
+    says "Magnetometer: holding the room's yaw".
+  - The same line shows `imu … C, offset moved … deg/s for it`. A temperature stuck at one value
+    (25.0 is the magnetometer record's placeholder) would mean the IMU record doesn't carry it; the
+    offset then stays put.
+
+Result in the glasses (the user's words): "it works."
+
 ## Starts that didn't hold
 
 Three `desk.py --lsr` starts in a row (21:09, 21:10, 21:11) never entered host render. Scene mode 1
@@ -368,11 +453,11 @@ Alt+Shift+X and start again.
 
 ## Still open
 
-- **The displays drift slowly to the right.** In host render the glasses turn the frame by xdesk's
-  poses, which come from the gyro with gravity: gravity fixes pitch and roll but not yaw, so an
-  offset error about up slides the room. Recentering learns from it (Alt+Shift+R twice, a minute or
-  two apart, facing the same front). The planned fix: a slow yaw correction from the glasses'
-  magnetometer (report 0x04 on 52998).
+- **The displays drifted slowly to the right.** Gravity fixes pitch and roll but not yaw, so the
+  gyro's offset error about up slid the room. The magnetometer now holds yaw, and the gyro's offset
+  follows the factory's temperature table (section 8); both work in the glasses. Not measured yet:
+  how far the room moves over an hour, whether the magnetometer's offset changes with the display's
+  brightness, and whether the IMU record's temperature is the one the table was made with.
 - **Slight distortion when shaking the head fast.** It is not missing poses: `pose_error` comes
   only in the first moment. More likely each 32-line block is warped to its own moment, as designed,
   and the IMU's extrapolation strains in a fast shake.
@@ -414,6 +499,7 @@ Learned the hard way, or read from the firmware as dangerous.
 | `tools/linux/desk/app.c`, `.h` | the space: items, `Surface`, turn, tilt and roll, the space zoom, layout, menus and panels |
 | `tools/linux/desk/keys.c`, `.h` | every action's keys: defaults, yours, the ones desk.py binds |
 | `tools/linux/desk/apps.c`, `.h` | a saved layout's apps started from their desktop entries |
+| `tools/linux/desk/mag.c`, `.h` | the magnetometer: its offset and mounting learned from head turns; the yaw held |
 | `tools/linux/hostrender.py` | the control link, scene mode, LSR, the glasses' log, the watchdog |
 | `tools/linux/lsr/lsrcard.c`, `lsr.py` | the two-display test that proved the formats |
 | `docs/research/notes-lsr-host-render.md` | the research notes: addresses, confidence, logs |

@@ -1,10 +1,11 @@
 // A window's own display, as HyperVNC pops a window out: a headless output sized and placed by a
 // monitor rule set before it's made (so it appears where it belongs, never where "auto" would put
-// it), a workspace rule with no gaps, border or rounding, and the window moved there silently. It
-// tiles alone under the display's own bar (Omarchy's bar comes up on every output, and draws over a
-// fullscreen window, so HyperVNC's fullscreen would hide the app's top under it): the bar's widgets
-// are there to click on every display. The scale is the output's: Hyprland draws at full
-// resolution and the app lays out in fewer, bigger points.
+// it), a workspace rule with no gaps, border or rounding, and the window moved there silently and
+// made fullscreen. Omarchy's bar comes up on every output, but fades out over a window Hyprland
+// holds fullscreen, so the window fills its display to the edges. Fullscreen for Hyprland only:
+// the app isn't told, so it doesn't go into a fullscreen of its own (a browser keeps its tabs). The
+// scale is the output's: Hyprland draws at full resolution and the app lays out in fewer, bigger
+// points.
 //
 // Two things about this machine: a monitor without a rule of its own is placed "auto", right of the
 // rightmost, so a display out to the right shoves it along; every real monitor is pinned where it is
@@ -25,7 +26,7 @@
 #define MAX_DISPLAYS 16
 #define MAX_OPS 64
 
-enum { OPEN, UPDATE, CLOSE, CLOSE_ALL };
+enum { OPEN, UPDATE, FILL, CLOSE, CLOSE_ALL };
 
 typedef struct {
     int kind;
@@ -183,8 +184,9 @@ static void open_display(const DisplaySpec *s) {
         if (!output(s->name, &m)) goto failed;
     }
     bare_workspace(m.workspace, 1);
-    fullscreen(s->address, 0); // a window fullscreen on its monitor would cover the bar here
+    fullscreen(s->address, 0); // not on the monitor it leaves
     if (move_window(s->address, m.workspace) != 0) goto failed;
+    fullscreen(s->address, 1);
     set_state(s->name, s->address, m.workspace, DISPLAY_OPEN);
     printf("displays: window %s on %s, %dx%d at scale %.4g, workspace %d\n", s->address, s->name, s->w, s->h, s->scale, m.workspace);
     return;
@@ -247,6 +249,10 @@ static void *thread(void *arg) {
             pin_real();
             rule(&op.spec);
             break;
+        case FILL:
+            fullscreen(op.spec.address, 1);
+            printf("displays: window %s fills %s again\n", op.spec.address, op.spec.name);
+            break;
         case CLOSE: close_display(op.spec.name, op.spec.address, op.home_ws); break;
         case CLOSE_ALL:
             for (;;) {
@@ -304,6 +310,13 @@ void displays_start(void) {
 
 void displays_open(const DisplaySpec *s) { queue(OPEN, s, 0); }
 void displays_update(const DisplaySpec *s) { queue(UPDATE, s, 0); }
+
+void displays_fill(const char *name, const char *address) {
+    DisplaySpec s = {0};
+    snprintf(s.name, sizeof s.name, "%s", name);
+    snprintf(s.address, sizeof s.address, "%s", address);
+    queue(FILL, &s, 0);
+}
 
 void displays_close(const char *name, const char *address, int home_ws) {
     DisplaySpec s = {0};

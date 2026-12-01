@@ -148,6 +148,8 @@ int hypr_windows(HyprWindow *out, int cap) {
             copy(out[n].cls, sizeof out[n].cls, v);
         } else if ((v = field(line, "title"))) {
             copy(out[n].title, sizeof out[n].title, v);
+        } else if ((v = field(line, "fullscreen"))) {
+            out[n].fullscreen = atoi(v);
         } else if ((v = field(line, "focusHistoryID"))) {
             out[n].focus_history = atoi(v);
         } else if ((v = field(line, "stableID"))) {

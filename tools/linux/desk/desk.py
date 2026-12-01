@@ -357,6 +357,18 @@ def display_tan(cal):
         return None
 
 
+def gyro_temperatures(cal):
+    """The factory's gyro offset at each temperature (gyro_bias_temp_data), for xdesk's --gyro-temp:
+    "temp:x,y,z/...", coolest first. None if not in [cal]."""
+    try:
+        table = sorted((float(e["temp"]), [float(v) for v in e["bias"]]) for e in cal["IMU"]["device_1"]["gyro_bias_temp_data"])
+        if len(table) < 2 or any(len(b) != 3 for _, b in table):
+            return None
+        return "/".join(f"{t:.2f}:{b[0]:.7f},{b[1]:.7f},{b[2]:.7f}" for t, b in table)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def eye_position(cal):
     """Where the eyes are in the IMU's axes (x right, y down, z forward; m): the middle of the two
     displays' poses in the calibration. xvio tracks the IMU; xdesk draws from here."""
@@ -525,6 +537,9 @@ def main():
         if rotation:
             own += ["--display-q", ",".join(f"{v:.7f}" for v in rotation)]
             print("displays' pose from the factory calibration")
+        temperatures = gyro_temperatures(cal)
+        if temperatures:
+            own += ["--gyro-temp", temperatures]
         if args.six_dof:
             own += ["--vio", str(VIO_PORT)]
             eye = eye_position(cal)

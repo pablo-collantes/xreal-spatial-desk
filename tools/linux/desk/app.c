@@ -179,7 +179,8 @@ typedef struct {
     int home_ws;           // where its window goes back to, 0 for the first monitor's
     int sent_x, sent_y, sent_w, sent_h;
     float sent_scale;
-    uint64_t mismatch_since, opened_at;
+    uint64_t mismatch_since, opened_at, unfilled_since;
+    int fill_tries;        // times its window was made fullscreen again since its display opened
     int jump_in;           // the cursor onto it once it's open
     // Live.
     Capture *cap;
@@ -336,7 +337,7 @@ static void write_items(FILE *f) {
             fprintf(f, "output %s %.2f %.2f %.3f %.3f %d %.1f %.1f %.1f\n", it->key, it->yaw, it->pitch, it->width, it->distance, it->curved,
                     it->turn, it->tilt, it->roll);
         } else {
-            fprintf(f, "window %s %s %s %.2f %.2f %.3f %.3f %d %d %d %.3g %d %.1f %.1f %.1f\n", it->key, it->cls[0] ? it->cls : "-",
+            fprintf(f, "window %s %s %s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f\n", it->key, it->cls[0] ? it->cls : "-",
                     it->title[0] ? it->title : "-", it->yaw, it->pitch, it->width, it->distance, it->curved, it->px_w, it->px_h,
                     it->scale, it->free_shape, it->turn, it->tilt, it->roll);
         }
@@ -698,12 +699,22 @@ static void sync_items(void) {
         if (state == DISPLAY_OPEN && it->disp_state != DISPLAY_OPEN) {
             if (it->cap) capture_stop(it->cap);
             it->cap = capture_output(it->disp);
+            it->fill_tries = 0, it->unfilled_since = 0;
         }
         it->disp_state = state;
         const HyprMonitor *m = monitor_named(it->disp);
         if (m && state == DISPLAY_OPEN) {
-            it->x = m->x, it->y = m->y, it->w = m->w, it->h = m->h, it->bar = m->reserved_top;
             it->reachable = w && w->monitor == m->id;
+            // Its window fullscreen there, over the bar (which fades out); made so again if it left
+            // that (a few times: not a fight with someone who wants it otherwise).
+            int filled = w && w->fullscreen == 2;
+            it->x = m->x, it->y = m->y, it->w = m->w, it->h = m->h, it->bar = filled ? 0 : m->reserved_top;
+            if (filled || !it->reachable) it->unfilled_since = 0;
+            else if (!it->unfilled_since) it->unfilled_since = now;
+            else if (now - it->unfilled_since > MISMATCH_NS && it->fill_tries < 3) {
+                displays_fill(it->disp, it->address);
+                it->fill_tries++, it->unfilled_since = 0;
+            }
             // Not where it was put (a config reload undoes rules): put again, after a while.
             int off = m->x != it->sent_x || m->y != it->sent_y || m->px_w != it->sent_w || m->px_h != it->sent_h;
             if (!off) it->mismatch_since = 0;
@@ -2065,12 +2076,13 @@ static void draw_surface(const float *mvp, const Item *it, float grow, int mode_
     draw_strip(mvp, v, (steps + 1) * 2, mode_, tint, bgr);
 }
 
-/** The corners of a rectangle centred on [c] in the plane of [r], [u], half [hw] x [hh]. */
-static void corners(const float *c, const float *r, const float *u, float hw, float hh, float out[4][3]) {
-    for (int i = 0; i < 3; i++) {
-        out[0][i] = c[i] - r[i] * hw + u[i] * hh, out[1][i] = c[i] + r[i] * hw + u[i] * hh;
-        out[2][i] = c[i] - r[i] * hw - u[i] * hh, out[3][i] = c[i] + r[i] * hw - u[i] * hh;
-    }
+/** The part of surface [s] from [x0] to [x1] across and [y0] to [y1] up (metres from its centre,
+ * along the curve if curved; past its edges too), as one flat quad: short enough not to need more. */
+static void draw_patch(const float *mvp, const Surface *s, float x0, float x1, float y0, float y1, const float *tint) {
+    float q[4][3];
+    surface_point(s, x0, y1, q[0], NULL), surface_point(s, x1, y1, q[1], NULL);
+    surface_point(s, x0, y0, q[2], NULL), surface_point(s, x1, y0, q[3], NULL);
+    draw_quad(mvp, q, 1, tint, 0);
 }
 
 /** Pixel rectangle [x, y, w, h] (top-left origin) as corners, for the screen matrix. */
@@ -2175,10 +2187,10 @@ static const KeyRow KEY_ROWS[] = {
 #define KP_TOP 150
 #define KP_ROW 36
 #define LP_W 1000
-#define LP_H 720
+#define LP_H 800
 #define LP_TOP 168
-#define LP_ROW 54
-#define LP_SHOWN 8
+#define LP_ROW 74
+#define LP_SHOWN 6
 
 static int shown_row(int k) { return !(KEY_ROWS[k].where & NOT_HOST) || !host_render; }
 
@@ -2198,6 +2210,7 @@ static const char *action_name(Action a) {
 typedef struct {
     char path[600], name[64];
     int monitors, windows;
+    char apps[160];        // its windows: each one's class, resolution and scale
     time_t at;
 } Saved;
 static Saved saved[32];
@@ -2221,7 +2234,7 @@ static void list_layouts(void) {
         FILE *f = fopen(sv->path, "r");
         if (!f) continue;
         snprintf(sv->name, sizeof sv->name, "%.*s", (int)(n - 7), e->d_name);
-        sv->monitors = sv->windows = 0;
+        sv->monitors = sv->windows = 0, sv->apps[0] = 0;
         char line[512];
         Item it;
         while (fgets(line, sizeof line, f)) {
@@ -2229,8 +2242,17 @@ static void list_layouts(void) {
                 line[strcspn(line, "\r\n")] = 0;
                 snprintf(sv->name, sizeof sv->name, "%.63s", line + 5);
             } else if (parse_item(line, &it)) {
-                if (it.kind == OUTPUT) sv->monitors++;
-                else sv->windows++;
+                if (it.kind == OUTPUT) {
+                    sv->monitors++;
+                    continue;
+                }
+                sv->windows++;
+                char one[96], at[24] = "";
+                if (it.scale != 1) snprintf(at, sizeof at, " at %.4g×", it.scale);
+                snprintf(one, sizeof one, "%s%.40s %d×%d%s", sv->apps[0] ? " · " : "", it.cls[0] ? it.cls : "window", it.px_w, it.px_h, at);
+                size_t used = strlen(sv->apps);
+                if (used + strlen(one) < sizeof sv->apps) snprintf(sv->apps + used, sizeof sv->apps - used, "%s", one);
+                else if (used + 6 < sizeof sv->apps && !strstr(sv->apps, " …")) snprintf(sv->apps + used, sizeof sv->apps - used, " …");
             }
         }
         fclose(f);
@@ -2637,9 +2659,9 @@ static void draw_keys_panel(void) {
 
 static void draw_layouts_panel(void) {
     p_title("<b>Layouts</b>");
-    p_text("<span foreground='#c8d0e0'>The space as it is now, kept under a name: its monitors and windows, where each one is, and its zoom, "
-           "around the front you face when you recenter. Opening one puts it back: windows come from the open ones, or their apps are "
-           "started.</span>",
+    p_text("<span foreground='#c8d0e0'>The space as it is now, kept under a name: its monitors and windows, where each one is, each "
+           "window's resolution and scale, and the zoom, around the front you face when you recenter. Opening one puts it back: windows "
+           "come from the open ones, or their apps are started.</span>",
            17, 28, 82, panel_w - 56);
     float y = LP_TOP;
     const float dim[4] = {0.12f, 0.13f, 0.17f, 1};
@@ -2652,15 +2674,21 @@ static void draw_layouts_panel(void) {
         snprintf(t, sizeof t, "<b>%.40s</b>   <span size='85%%' foreground='#a8b0c0'>%d monitor%s · %d window%s · %s</span>", name, sv->monitors,
                  sv->monitors == 1 ? "" : "s", sv->windows, sv->windows == 1 ? "" : "s", when);
         g_free(name);
-        p_text(t, 20, 32, y + 10, 0);
+        p_text(t, 20, 32, y + 6, 0);
+        if (sv->apps[0]) {
+            char *apps = g_markup_escape_text(sv->apps, -1);
+            snprintf(t, sizeof t, "<span foreground='#a8b0c0'>%.250s</span>", apps);
+            g_free(apps);
+            p_text(t, 16, 32, y + 40, 0);
+        }
         float bx = (float)panel_w - 28;
         if (confirm == k) {
-            bx -= 90, p_button("No", bx, y + 4, 90, 38, HIT(H_NO, k), 0);
-            bx -= 10 + 200, p_button(confirm_kind == H_OVER ? "<b>Save over it?</b>" : "<b>Delete it?</b>", bx, y + 4, 200, 38, HIT(H_YES, k), 1);
+            bx -= 90, p_button("No", bx, y + 2, 90, 38, HIT(H_NO, k), 0);
+            bx -= 10 + 200, p_button(confirm_kind == H_OVER ? "<b>Save over it?</b>" : "<b>Delete it?</b>", bx, y + 2, 200, 38, HIT(H_YES, k), 1);
         } else {
-            bx -= 100, p_button("Delete", bx, y + 4, 100, 38, HIT(H_DELETE, k), 0);
-            bx -= 10 + 130, p_button("Save over", bx, y + 4, 130, 38, HIT(H_OVER, k), 0);
-            bx -= 10 + 100, p_button("<b>Open</b>", bx, y + 4, 100, 38, HIT(H_OPEN, k), 0);
+            bx -= 100, p_button("Delete", bx, y + 2, 100, 38, HIT(H_DELETE, k), 0);
+            bx -= 10 + 130, p_button("Save over", bx, y + 2, 130, 38, HIT(H_OVER, k), 0);
+            bx -= 10 + 100, p_button("<b>Open</b>", bx, y + 2, 100, 38, HIT(H_OPEN, k), 0);
         }
     }
     if (saved_count > LP_SHOWN) {
@@ -2928,17 +2956,32 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             draw_surface(world, it, 0, 1, WAITING, 0);
         }
         if (i == busy) {
-            // The corners that size it (a little bigger under the cursor), and a free shape's sides.
+            // Where it's grabbed to size it: its outline thicker along each corner, and along the
+            // middle of a free shape's sides; thicker and brighter under the cursor, or dragged.
+            static const float LIT[4] = {0.75f, 0.92f, 1, 1};
             int free_shape = it->kind == WINDOW && it->free_shape;
+            int held_corner = drag == RESIZE && drag_sx && drag_sy ? (drag_sx > 0) | (drag_sy < 0) << 1 : -1;
+            int held_side = drag == RESIZE && !(drag_sx && drag_sy) ? (drag_sx < 0 ? LEFT : drag_sx > 0 ? RIGHT : drag_sy > 0 ? TOP : BOTTOM) : -1;
+            Surface sf;
+            surface_of(it, &sf);
+            float degree = it->distance * tanf(1 / DEG) / zoom, arm = fminf(CORNER_DEGREES * degree, 0.4f * fminf(sf.hw, sf.hh));
             for (int k2 = 0; k2 < (free_shape ? 8 : 4); k2++) {
-                static const float AT[8][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}, {0, 0.5f}, {1, 0.5f}, {0.5f, 0}, {0.5f, 1}};
-                int big = (k2 < 4 && (k2 == hover_corner || (drag == RESIZE && drag_sx && drag_sy))) || (k2 >= 4 && k2 - 4 == hover_side);
-                float p[3], r[3], q[4][3], s = it->distance * tanf((big ? 1.1f : 0.7f) / DEG) / zoom;
-                Surface sf;
-                surface_of(it, &sf);
-                point_at(it, AT[k2][0], AT[k2][1], p, r);
-                corners(p, r, sf.u, s, s, q);
-                draw_quad(world, q, 1, ACCENT, 0);
+                int lit = k2 < 4 ? (held_corner >= 0 ? k2 == held_corner : k2 == hover_corner)
+                                 : (held_side >= 0 ? k2 - 4 == held_side : k2 - 4 == hover_side);
+                float t = (lit ? 0.55f : 0.42f) * degree;
+                const float *tint = lit ? LIT : ACCENT;
+                if (k2 < 4) {
+                    // An L round the corner, outside the picture: along the top or bottom, then the side.
+                    float sx = (k2 & 1) ? 1 : -1, sy = (k2 >> 1) ? -1 : 1, x = sx * sf.hw, y = sy * sf.hh;
+                    draw_patch(world, &sf, x - sx * arm, x + sx * t, y, y + sy * t, tint);
+                    draw_patch(world, &sf, x, x + sx * t, y - sy * arm, y, tint);
+                } else if (k2 - 4 <= RIGHT) {
+                    float x = (k2 - 4 == RIGHT ? 1 : -1) * sf.hw;
+                    draw_patch(world, &sf, x, x + (k2 - 4 == RIGHT ? t : -t), -arm, arm, tint);
+                } else {
+                    float y = (k2 - 4 == TOP ? 1 : -1) * sf.hh;
+                    draw_patch(world, &sf, -arm, arm, y, y + (k2 - 4 == TOP ? t : -t), tint);
+                }
             }
         }
     }

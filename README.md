@@ -25,11 +25,11 @@ phone, no cloud.
 | Part | State |
 |---|---|
 | Several displays held in the room by the glasses (`desk.py --lsr`) | **Works** on the XREAL 1S, firmware 2.1.0. The One runs the same firmware, untested in this mode |
-| Monitors mirrored; windows moved onto displays of their own; arranged with the mouse | Works |
+| Monitors mirrored; windows moved onto displays of their own, fullscreen there; arranged with the mouse | Works |
 | Turn, tilt and roll each display; zoom the whole space | Works |
 | Your own keys (a panel in the room), saved layouts, each window's resolution and scale | Works |
 | Only the displays are seen: the space behind them is black, which the glasses don't light | Works |
-| Head tracking | 3DoF from the glasses' IMU. Drifts slowly in yaw; recentering learns from it. A magnetometer correction is planned |
+| Head tracking | 3DoF from the glasses' IMU. The magnetometer holds yaw (its offset learned from ordinary head turns), and the gyro's offset follows the factory's temperature table. **Works** on the 1S |
 | The older path, xdesk warping by itself (90 or 120 Hz, no `--lsr`) | Works on the One and the 1S, with some judder. `--lsr` replaces it |
 | 6DoF from the XREAL Eye (`tools/linux/vio`, OpenVINS) and hand tracking (`tools/linux/hands`) | Experimental |
 

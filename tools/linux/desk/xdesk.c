@@ -2,11 +2,12 @@
 //
 // The glasses sit in Follow mode and show whatever arrives, head-locked; this program turns the
 // head with the picture instead. It tracks the head from the glasses' IMU (TCP 52998, 1000 Hz,
-// the same filter as the Android app's HeadTracker), learns when the glasses take each frame from
-// their frame clock (TCP 52996, one message per incoming DP frame, on the IMU's clock), and draws a
-// world-locked space of monitors and windows mirrored from Hyprland, on black: the glasses light no
-// black pixel, so the items alone are seen, in the room (the command grid shows an angle grid). The
-// space itself (what's in it, the mouse that arranges it, the glasses' picture size) is app.c.
+// the same filter as the Android app's HeadTracker; the yaw held by the magnetometer, mag.c), learns
+// when the glasses take each frame from their frame clock (TCP 52996, one message per incoming DP
+// frame, on the IMU's clock), and draws a world-locked space of monitors and windows mirrored from
+// Hyprland, on black: the glasses light no black pixel, so the items alone are seen, in the room (the
+// command grid shows an angle grid). The space itself (what's in it, the mouse that arranges it, the
+// glasses' picture size) is app.c.
 //
 // Two pacings, the command pacing to switch (Alt+Shift+V):
 //   vsync: swap every vblank; the pose is predicted [predict] ms past the moment of drawing.
@@ -40,6 +41,7 @@
 #include "app.h"
 #include "glasses.h"
 #include "hostrender.h"
+#include "mag.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <math.h>
@@ -65,6 +67,7 @@
 #define SENSOR_MAGIC_ALT 0x2736
 #define FRAME_MAGIC 0x2731
 #define IMU_REPORT 0x0B
+#define MAG_REPORT 0x04
 
 // HeadTracker's constants, unchanged.
 #define STILL_RATE 0.08f
@@ -318,12 +321,65 @@ static void save_axes(const float *r, const float *u) {
 static float bias[3], noise;
 static int bias_known;
 
+// The factory's gyro offset at each temperature (desk.py --gyro-temp, gyro_bias_temp_data): its own
+// values aren't the stream's offset, but how they change as the glasses warm is the sensor's. So the
+// offset taken off the gyro is [bias], measured here (on the desk, held still, set down, a recenter)
+// at [bias_temp], moved by the table's change from then to the IMU's temperature now.
+#define MAX_TEMPS 64
+static float temp_at[MAX_TEMPS], temp_bias[MAX_TEMPS][3];
+static int temp_count;
+static float bias_temp = NAN; // the IMU's temperature when [bias] was measured; NAN if unknown
+static float imu_temp = NAN;  // now (the record's 0x40, C), smoothed over 5 s
+static float used[3];         // what's taken off the gyro
+
+/** The factory's offset at [t]: between its two nearest temperatures, the end ones outside them. */
+static void factory_bias(float t, float *out) {
+    int k = 0;
+    while (k < temp_count && temp_at[k] <= t) k++;
+    if (k == 0 || k == temp_count) {
+        memcpy(out, temp_bias[k ? temp_count - 1 : 0], 3 * sizeof *out);
+        return;
+    }
+    float f = (t - temp_at[k - 1]) / (temp_at[k] - temp_at[k - 1]);
+    for (int i = 0; i < 3; i++) out[i] = temp_bias[k - 1][i] * (1 - f) + temp_bias[k][i] * f;
+}
+
+/** --gyro-temp: "temp:x,y,z/temp:x,y,z/...", coolest first. */
+static void read_temps(const char *p) {
+    float t, x, y, z;
+    int n;
+    temp_count = 0;
+    while (temp_count < MAX_TEMPS && sscanf(p, "%f:%f,%f,%f%n", &t, &x, &y, &z, &n) == 4) {
+        if (temp_count && t <= temp_at[temp_count - 1]) break;
+        temp_at[temp_count] = t, temp_bias[temp_count][0] = x, temp_bias[temp_count][1] = y, temp_bias[temp_count][2] = z;
+        temp_count++;
+        p += n;
+        if (*p++ != '/') break;
+    }
+}
+
+static void update_offset(void) {
+    memcpy(used, bias, sizeof used);
+    if (temp_count < 2 || isnan(imu_temp) || isnan(bias_temp)) return;
+    float now[3], then[3];
+    factory_bias(imu_temp, now), factory_bias(bias_temp, then);
+    for (int i = 0; i < 3; i++) used[i] += now[i] - then[i];
+}
+
+/** [bias] was just measured: at the temperature now. */
+static void measured_now(void) {
+    bias_temp = imu_temp;
+    update_offset();
+}
+
 static void load_bias(void) {
     FILE *f = fopen(bias_path, "r");
     if (!f) return;
     if (fscanf(f, "bias %f %f %f", &bias[0], &bias[1], &bias[2]) == 3) {
         bias_known = 1;
         if (fscanf(f, " noise %f", &noise) != 1) noise = 0;
+        if (fscanf(f, " temp %f", &bias_temp) != 1) bias_temp = NAN;
+        update_offset();
         printf("gyro offset from %s: %.5f %.5f %.5f, %s\n", bias_path, bias[0], bias[1], bias[2],
                noise > 0 ? "re-measured whenever they lie still on the desk" : "press C once to re-measure it on every set-down");
     }
@@ -333,7 +389,9 @@ static void load_bias(void) {
 static void save_bias(void) {
     FILE *f = fopen(bias_path, "w");
     if (!f) return;
-    fprintf(f, "bias %f %f %f noise %f\n", bias[0], bias[1], bias[2], noise);
+    fprintf(f, "bias %f %f %f noise %f", bias[0], bias[1], bias[2], noise);
+    if (!isnan(bias_temp)) fprintf(f, " temp %.2f", bias_temp);
+    fprintf(f, "\n");
     fclose(f);
 }
 
@@ -413,6 +471,7 @@ static void align(const float *up_now, uint64_t t_host) {
     float zero[3] = {0};
     publish(zero, t_host);
     centered_at = t_host, centered = 1;
+    mag_reset();
 }
 
 /** sensor -> world [ahead] seconds past the pose, the head turning on as it was. */
@@ -475,6 +534,8 @@ static void learn_from_recenter(float yaw, uint64_t t_host) {
     float r[9], trust = secs / (secs + LEARN_HALF_S);
     qmat(q, r);
     for (int i = 0; i < 3; i++) bias[i] -= trust * rate * r[3 + i];
+    if (isnan(bias_temp)) bias_temp = imu_temp; // what it learned is right at the temperature now
+    update_offset();
     save_bias();
     printf("recenter: the desk had drifted %.1f deg %s in %.0f s (%.3f deg/s); %.0f%% of that taken off the gyro offset, saved\n",
            fabsf(yaw) * 57.29578f, way, secs, fabsf(rate) * 57.29578f, trust * 100);
@@ -489,9 +550,10 @@ static void check_set_down(float gx, float gy, float gz, float ax, float ay, flo
     if (noise <= 0 || !still_add(&set_down, gx, gy, gz, ax, ay, az)) return;
     float mean[3], spread = still_result(&set_down, mean), shift = 0;
     set_down.n = 0;
-    for (int i = 0; i < 3; i++) shift = fmaxf(shift, fabsf(mean[i] - bias[i]));
+    for (int i = 0; i < 3; i++) shift = fmaxf(shift, fabsf(mean[i] - used[i]));
     if (spread > AUTO_SPREAD * noise || shift > AUTO_SHIFT) return;
     memcpy(bias, mean, sizeof bias);
+    measured_now();
     save_bias();
     set_down_done = 1;
     centered = 0; // the drift so far was the old offset's: the next recenter only sets the front
@@ -517,7 +579,7 @@ static void finish_axes(const float *right_guess, int guessed) {
 }
 
 static void track(float gx, float gy, float gz, float ax, float ay, float az, float dt, uint64_t t_host) {
-    float wx = gx - bias[0], wy = gy - bias[1], wz = gz - bias[2];
+    float wx = gx - used[0], wy = gy - used[1], wz = gz - used[2];
     motion += (sqrtf(wx * wx + wy * wy + wz * wz) - motion) * 0.02f;
     float rate[3] = {wx, wy, wz};
     if (motion < CALM_RATE) {
@@ -542,12 +604,23 @@ static void track(float gx, float gy, float gz, float ax, float ay, float az, fl
     if (recenter_wanted) {
         recenter_wanted = 0;
         float yaw = yaw_to_face();
-        learn_from_recenter(yaw, t_host);
+        // While the magnetometer holds the yaw, the room hasn't drifted: the turn is the viewer's.
+        if (mag_holding()) printf("recenter: turned %.1f deg; the magnetometer held the yaw, so not learned from\n", yaw * 57.29578f);
+        else learn_from_recenter(yaw, t_host);
         turn_world_to_face(yaw);
+        mag_turned(yaw);
         centered_at = t_host, centered = 1;
     }
     publish(rate, t_host);
     check_set_down(gx, gy, gz, ax, ay, az);
+}
+
+/** A magnetometer reading: the world turned toward the heading it holds (mag.c). */
+static void magnetic(const float *m, uint64_t ts) {
+    float r[9];
+    qmat(q, r);
+    float turn = mag_sample(m, r, ts);
+    if (turn != 0) turn_world_to_face(turn);
 }
 
 /** Host render: the head as the picture is drawn (the displays' axes, xdesk's world) to the
@@ -561,9 +634,18 @@ static void feed(uint64_t ts) {
     hr_pose(x, ts);
 }
 
-static void sample(uint64_t ts, uint64_t t_host, float gx, float gy, float gz, float ax, float ay, float az) {
+static void sample(uint64_t ts, uint64_t t_host, float gx, float gy, float gz, float ax, float ay, float az, float temp) {
     float dt = (last_ts == 0 || ts <= last_ts || ts - last_ts > 50000000ull) ? 0.001f : (float)(ts - last_ts) / 1e9f;
     last_ts = ts;
+    if (isfinite(temp) && temp > -20 && temp < 100) {
+        static int tick;
+        imu_temp = isnan(imu_temp) ? temp : imu_temp + (temp - imu_temp) * fminf(1, dt / 5);
+        if (bias_known && isnan(bias_temp)) {
+            bias_temp = imu_temp;
+            printf("gyro offset: the temperature it was measured at isn't known; taken as now, %.1f C\n", imu_temp);
+        }
+        if (++tick % 100 == 0) update_offset(); // ten times a second: the temperature moves slowly
+    }
     if (relearn_wanted) {
         relearn_wanted = 0;
         axes_known = 0;
@@ -582,6 +664,7 @@ static void sample(uint64_t ts, uint64_t t_host, float gx, float gy, float gz, f
         float before[3] = {bias[0], bias[1], bias[2]};
         noise = still_result(&table_still, bias);
         bias_known = 1;
+        measured_now();
         save_bias();
         printf("gyro offset from the desk: %.5f %.5f %.5f (was %.5f %.5f %.5f), spread %.5f, saved; put the glasses on\n",
                bias[0], bias[1], bias[2], before[0], before[1], before[2], noise);
@@ -601,7 +684,10 @@ static void sample(uint64_t ts, uint64_t t_host, float gx, float gy, float gz, f
         accel_sum[0] += ax, accel_sum[1] += ay, accel_sum[2] += az;
         if (++still_count < STILL_SAMPLES) return;
         // Without a desk calibration, the offset is what the gyro read while the head held still.
-        if (!bias_known) for (int i = 0; i < 3; i++) bias[i] = gyro_sum[i] / still_count;
+        if (!bias_known) {
+            for (int i = 0; i < 3; i++) bias[i] = gyro_sum[i] / still_count;
+            measured_now();
+        }
         memcpy(up, accel_sum, sizeof up);
         norm3(up);
         printf("gyro offset %.5f %.5f %.5f (%s), up %.3f %.3f %.3f\n", bias[0], bias[1], bias[2],
@@ -625,7 +711,7 @@ static void sample(uint64_t ts, uint64_t t_host, float gx, float gy, float gz, f
         }
         break;
     case LOOK_UP: {
-        float w[3] = {gx - bias[0], gy - bias[1], gz - bias[2]};
+        float w[3] = {gx - used[0], gy - used[1], gz - used[2]};
         if ((long long)(now_ns() - look_started) > LOOK_TIMEOUT_NS) {
             float guess[3] = {1, 0, 0};
             finish_axes(guess, 1);
@@ -680,7 +766,12 @@ static void *imu_thread(void *arg) {
         while ((n = read_message(s, body, sizeof body, &magic)) >= 0) {
             uint64_t t_recv = now_ns();
             if ((magic != SENSOR_MAGIC && magic != SENSOR_MAGIC_ALT) || n < 0x48) continue;
-            if (le32(body + 0x18) != IMU_REPORT) continue;
+            uint32_t kind = le32(body + 0x18);
+            if (kind == MAG_REPORT && phase == READY) {
+                float m[3] = {lef(body + 0x34), lef(body + 0x38), lef(body + 0x3C)};
+                magnetic(m, le64(body + 0x08));
+            }
+            if (kind != IMU_REPORT) continue;
             uint64_t ts = le64(body + 0x08);
             // The glasses' clock against ours: the quickest delivery seen in the last 1-2 s.
             int64_t d = (int64_t)(t_recv - ts);
@@ -698,7 +789,7 @@ static void *imu_thread(void *arg) {
             pthread_mutex_unlock(&stat_lock);
             sample(ts, ts + (uint64_t)off,
                    lef(body + 0x1C), lef(body + 0x20), lef(body + 0x24),
-                   lef(body + 0x28), lef(body + 0x2C), lef(body + 0x30));
+                   lef(body + 0x28), lef(body + 0x2C), lef(body + 0x30), lef(body + 0x40));
         }
         close(s);
         printf("IMU stream dropped; reconnecting\n");
@@ -985,15 +1076,23 @@ static void print_stats(double secs, uint64_t frames, uint64_t missed, unsigned 
         pthread_mutex_unlock(&vio_lock);
         snprintf(six, sizeof six, " | %s%s, xvio %.0f/s", vio_on ? "" : "(off) ", vio_state, (double)n / secs);
     }
+    char mag[96], warm[80] = "imu temperature: none";
+    mag_status(mag, sizeof mag);
+    if (!isnan(imu_temp)) {
+        // Read from the tracker's thread unlocked: a stale float in a stats line at worst.
+        float moved = sqrtf((used[0] - bias[0]) * (used[0] - bias[0]) + (used[1] - bias[1]) * (used[1] - bias[1]) + (used[2] - bias[2]) * (used[2] - bias[2]));
+        if (temp_count < 2) snprintf(warm, sizeof warm, "imu %.1f C, no factory table", imu_temp);
+        else snprintf(warm, sizeof warm, "imu %.1f C, offset moved %.3f deg/s for it", imu_temp, moved * 57.29578f);
+    }
     char host[80] = "";
     if (host_render) {
         unsigned long sent, unsent;
         hr_stats(&sent, &unsent);
         snprintf(host, sizeof host, " | host render: %.0f poses/s, %lu not sent%s", (double)sent / secs, unsent, hr_fed() ? "" : ", none now");
     }
-    printf("%s | %.1f fps, %lu late, mirror %.0f fps | glasses frame %.3f ms (stamps +-%.2f) | predict %+.0f ms, margin %.1f | imu %.0f Hz, delivery avg %.2f max %.2f ms | yaw %+.1f pitch %+.1f | %s | %s | fov %.1f deg%s%s%s\n",
+    printf("%s | %.1f fps, %lu late, mirror %.0f fps | glasses frame %.3f ms (stamps +-%.2f) | predict %+.0f ms, margin %.1f | imu %.0f Hz, delivery avg %.2f max %.2f ms | yaw %+.1f pitch %+.1f | %s | %s | %s | %s | fov %.1f deg%s%s%s\n",
            late ? "late " : "vsync", (double)frames / secs, (unsigned long)missed, (double)mirrored / secs, period, resid,
-           predict_ms, margin_ms, (double)imu / secs, age_avg, age_top, yaw, pitch, drifting, PHASES[phase],
+           predict_ms, margin_ms, (double)imu / secs, age_avg, age_top, yaw, pitch, drifting, warm, mag, PHASES[phase],
            2 * atanf(app_tan_x()) * 57.29578f, stab, six, host);
 }
 
@@ -1036,6 +1135,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--catch")) catch_deg = atoi(argv[i + 1]) >= 0 ? atoi(argv[i + 1]) : 5;
         else if (!strcmp(argv[i], "--vio")) vio_port = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--host-render")) host_render = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--gyro-temp")) read_temps(argv[i + 1]);
         else if (!strcmp(argv[i], "--eye")) sscanf(argv[i + 1], "%f,%f,%f", &eye_in_imu[0], &eye_in_imu[1], &eye_in_imu[2]);
         else if (!strcmp(argv[i], "--display-q")) {
             // display -> IMU, x y z w; the displays' axes are a camera's: x right, y down, z forward.
@@ -1047,7 +1147,7 @@ int main(int argc, char **argv) {
                 view_known = 1;
             }
         } else {
-            fprintf(stderr, "usage: xdesk [--tan-x T] [--picture WxH] [--unit SUFFIX] [--display-q X,Y,Z,W] [--display NAME] [--mirror OUTPUT|none] [--stab 0|1] [--tau MS] [--catch DEG] [--vio PORT] [--eye X,Y,Z] [--host-render 0|1] [--headless SECONDS]\n");
+            fprintf(stderr, "usage: xdesk [--tan-x T] [--picture WxH] [--unit SUFFIX] [--display-q X,Y,Z,W] [--display NAME] [--mirror OUTPUT|none] [--stab 0|1] [--tau MS] [--catch DEG] [--vio PORT] [--eye X,Y,Z] [--host-render 0|1] [--gyro-temp T:X,Y,Z/...] [--headless SECONDS]\n");
             return 2;
         }
     }
@@ -1063,6 +1163,9 @@ int main(int argc, char **argv) {
     mkdir(state_dir, 0755);
     load_axes();
     load_bias();
+    char mag_path[600];
+    snprintf(mag_path, sizeof mag_path, "%.*s/magnetometer%s", dir_len, state_path, unit);
+    mag_init(mag_path);
     const char *runtime = getenv("XDG_RUNTIME_DIR");
     snprintf(fifo_path, sizeof fifo_path, "%s/xdesk.cmd", runtime ? runtime : "/tmp");
     unlink(fifo_path);
@@ -1174,6 +1277,8 @@ int main(int argc, char **argv) {
             vio_anchor_wanted = 1; // the eyes back to the middle, where the head is now
             app_toast("Recentered");
         }
+        char mag_said[128];
+        if (mag_news(mag_said, sizeof mag_said)) app_toast(mag_said);
         if (atomic_exchange(&cmd_vio, 0) % 2 && vio_port) {
             vio_on = !vio_on;
             vio_anchor_wanted = 1;
