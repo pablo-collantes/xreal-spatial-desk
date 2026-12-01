@@ -20,6 +20,9 @@ void app_draw(const float *head_to_world, int ready, int phase, int grid, int w,
 void app_eye(const float *eye);
 /** A line for the app from xdesk's FIFO (any thread). */
 void app_command(const char *line);
+/** Where the keys from any window go when they reach xdesk's own window (Hyprland didn't take them
+ * first): xdesk's FIFO commands (keys.h). */
+void app_set_command_handler(void (*handler)(const char *));
 /** A message in view for 3 s (main thread). */
 void app_toast(const char *text);
 /** Degrees the desk sits from level (xdesk's home_pitch): every item's pitch is from there. */

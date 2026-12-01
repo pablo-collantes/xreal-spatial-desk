@@ -27,6 +27,7 @@ phone, no cloud.
 | Several displays held in the room by the glasses (`desk.py --lsr`) | **Works** on the XREAL 1S, firmware 2.1.0. The One runs the same firmware, untested in this mode |
 | Monitors mirrored; windows moved onto displays of their own; arranged with the mouse | Works |
 | Turn, tilt and roll each display; zoom the whole space | Works |
+| Your own keys (a panel in the room), saved layouts, each window's resolution and scale | Works |
 | Only the displays are seen: the space behind them is black, which the glasses don't light | Works |
 | Head tracking | 3DoF from the glasses' IMU. Drifts slowly in yaw; recentering learns from it. A magnetometer correction is planned |
 | The older path, xdesk warping by itself (90 or 120 Hz, no `--lsr`) | Works on the One and the 1S, with some judder. `--lsr` replaces it |
@@ -60,25 +61,32 @@ phone, no cloud.
    glasses. **Alt+Shift+X** quits and puts everything back. If a run dies, the next one
    undoes it first. The first run puts one monitor in front of you: `--mirror DP-1` picks
    which (by its Hyprland name; the default is HDMI-A-1).
-5. **Arrange it.** Press **Alt+L**, look where you want something, and press **M** to add
+5. **Arrange it.** Press **Alt+Q**, look where you want something, and press **M** to add
    a monitor or **W** to add the window you used last. Drag to move, drag a corner to
-   resize. **Alt+L** again to go back to using it.
+   resize. **Alt+Q** again to go back to using it.
 
 Outside arrange mode the mouse works normally: the cursor moves across the monitors and
 windows in the space, from one to the next across the gap between them.
 
 ## Keys
 
-While arranging (**Alt+L**):
+These are the defaults. **K** while arranging opens a panel where you look, and it stays there in
+the room: click a key, then press the new one (a key, a mouse button or a turn of the wheel, with
+any of Ctrl, Alt, Shift and Super). Each row resets on its own, or all at once. Your keys are kept
+in `~/.config/xreal-desk/keys`.
+
+While arranging (**Alt+Q**):
 
 | Do | What it does |
 |---|---|
 | Drag an item, or a corner | moves it around you, or resizes it |
+| Right click | its menu: resolution (720p to 4K, or free), scale (a slider), curve |
 | Shift+wheel | brings it nearer or pushes it away |
 | ← → / ↑ ↓ / Q E | turns, tilts or rolls it (5° a press, Shift for 1°); 0 squares it to you again |
 | Wheel, middle click | zooms the whole space; back to 1x |
-| Right click | an item's shape, scale and curve |
+| Ctrl+drag / A | moves everything together / centers everything where you look |
 | C / Del / M / W | curve or flatten / take out / add a monitor / add the window used last |
+| L / K | saved layouts / keys |
 
 From any window, while the desk runs:
 
@@ -91,7 +99,9 @@ From any window, while the desk runs:
 | Alt+Shift+X | quit |
 
 Positions, sizes, angles and the zoom are saved in `~/.local/state/xreal-desk/layout`. The
-next run puts them back.
+next run puts them back. **Layouts (L)** keep the space under a name to open again later: what's
+already there moves into place, and the apps of windows that aren't open are started from their
+desktop entries.
 
 ## How it works
 

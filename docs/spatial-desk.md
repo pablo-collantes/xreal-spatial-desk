@@ -22,29 +22,47 @@ first. The glasses' own log goes to `~/.local/state/xreal-desk/glasses-log-<time
 (`--no-netlog` leaves it off).
 
 Only the displays are seen: the space behind them is black, and the glasses light no black pixel.
-Alt+Shift+G (or G while arranging) shows an angle grid behind them instead, as a reference while
-placing things.
+Alt+Shift+G shows an angle grid behind them instead, as a reference while placing things.
 
-### Placing displays (Alt+L to arrange, Alt+L or Esc to go back)
+### Placing displays (Alt+Q to arrange, Alt+Q or Esc to go back)
+
+These are the defaults: **K** while arranging opens the keys panel, which changes any of them.
 
 | Do | What it does |
 |---|---|
-| Drag an item | moves it around you (any direction; up to 80 degrees up or down) |
-| Drag a corner | resizes it |
+| Drag an item, or a corner | moves it around you (up to 80 degrees up or down), or resizes it |
+| Right click | its menu: resolution, scale (a slider), curve, square to you, take out |
 | Shift+wheel | brings it nearer or pushes it away |
-| ← → | turns it about its own up (right edge away or toward you) |
-| ↑ ↓ | tilts it about its own right (top away or toward you) |
-| Q / E | rolls it about its facing |
-| Shift with the above | 1 degree a press instead of 5 |
-| 0 | squares it to you again (also in its right-click menu) |
-| Wheel | zooms the whole space: everything closer and bigger, or farther and smaller |
-| Middle click or Z | space back to 1x |
-| Right click | an item's shape, scale and curve |
+| ← → / ↑ ↓ / Q E | turns it about its own up, tilts it about its own right, rolls it |
+| Shift with those | 1 degree a press instead of 5; 0 squares it to you again |
+| Wheel, middle click | zooms the whole space (everything closer and bigger, or farther and smaller); back to 1x |
+| Ctrl+drag | moves everything together |
+| A | centers everything where you look |
 | C / Del / M / W | curve or flatten / take out / add a monitor / add the window used last |
+| L / K | saved layouts / keys |
+| Double click, Esc | back to using it |
 
 Turn and tilt stop at 75 degrees, because beyond that an item is seen nearly edge on. Every
 position, size, turn, tilt, roll and the space zoom are saved in `~/.local/state/xreal-desk/layout`.
 The next run puts them back.
+
+- **Keys (K).** A panel opens where you look and stays there in the room (drag its background to
+  move it). Click a key, then press the new one: a key, a mouse button or a turn of the wheel, with
+  any of Ctrl, Alt, Shift and Super. A key another action had moves over, and that action is left
+  with none. ↺ puts a row back; Reset all, clicked twice, puts every key back. The keys from any
+  window need Alt, Ctrl or Super; desk.py binds them in Hyprland again as soon as they change. Your
+  keys are kept in `~/.config/xreal-desk/keys` (only the changed ones).
+- **Layouts (L).** Saves the space under a name: its monitors and windows, where each one is, their
+  resolution and scale, and the zoom, relative to the front you face when you recenter. Opening one
+  moves what's already there into place and sends windows not in it back to the monitors. Its
+  windows come from the open ones (the same window, else the same app). An app with none open is
+  started from its desktop entry, and its window goes into place when it appears (within 30 s).
+  Kept in `~/.local/state/xreal-desk/layouts/`.
+- **Resolution and scale (right click on a window).** Resolution: 720p, 1080p, 1920×1200, 1440p,
+  2560×1600, 3440×1440, 4K, or free (drag its corners and sides). The window keeps its width in the
+  room; its height follows the shape. Scale: a slider from 0.5× to 3× with a tick at each scale the
+  resolution divides evenly (Hyprland needs a whole number of points each way); drag along it, or
+  turn the wheel over it.
 
 Outside arrange mode the mouse works normally. The real cursor moves across the monitors and
 windows in the space, from one item to the next across the gap between them.
@@ -280,12 +298,52 @@ float in the room.
 
 - **Black is see-through on these glasses:** the 1S's displays light no black pixel, and the frame
   is warped onto black. A black background leaves only the items, with no edge where the frame ends.
-- **The grid is off by default.** The sky shader draws pure black unless the grid is on; G in
-  xdesk's window, the FIFO's `grid`, and Alt+Shift+G (desk.py) turn it on and off, with a toast.
+- **The grid is off by default.** The sky shader draws pure black unless the grid is on; the FIFO's
+  `grid` (Alt+Shift+G through desk.py) turns it on and off, with a toast.
 - **Checked offscreen:** the sky shader lights 0 of 4096 pixels with the grid off, all of them with it
   on. The record's two rows stay as they were; the glasses hide them (`hide_metadata_lines`).
 
 Result (the user's words): "it works, the windows float now."
+
+### 7. Your own keys, saved layouts, resolutions (`desk/keys.c`, `desk/app.c`, `desk/apps.c`)
+
+Asked for next:
+- Alt+Q instead of Alt+L, one-handed.
+- A keys panel that hangs in the room and takes any combination, wheel combos included, with a
+  reset for each key and for all.
+- A cleaner right-click menu with a scale slider, and real control of a window's resolution.
+- Layouts saved by name, as Android saves them.
+- Moving everything at once and centering it, so a layout is saved around the right front.
+
+How:
+- **One table of actions** (`keys.c`): an id, whether it works from any window, a default. A
+  binding is modifiers plus a key, a mouse button, or one direction of the wheel, so the wheel's two
+  directions are two actions (nearer, farther) and either can go on a key instead. Keys are read
+  without their modifiers (Shift+[ is still [), so Shift can be part of any combination.
+- **The keys from any window still go through Hyprland, now from xdesk's table.** xdesk writes them
+  to `$XDG_RUNTIME_DIR/xdesk.binds` at start and on every change; desk.py watches that file and
+  binds them again. In xdesk's own window they work too, for when Hyprland already uses the key.
+  Arrange's key is taken over if something else has it (its line is put back at exit), as Alt+L
+  was; Alt+Shift+E, its stand-in, is gone.
+- **Panels are drawn into a texture of their own** and shown as a flat item where you looked, a panel
+  pixel to a glasses pixel, so the cursor's ray finds their buttons as it finds items.
+- **Scales are kept to the ones Hyprland takes:** a whole number of points each way, in 1/120ths
+  (Wayland's fractional scale). Preset resolutions can't keep the old rule of multiples of 30
+  pixels (1280 and 2560 aren't), so the slider shows the scales each resolution allows.
+- **Opening a layout moves, it doesn't rebuild:** windows already on displays keep them, so no output
+  is closed and made again. Apps are started with `gio launch` on their desktop entry, through
+  Hyprland, never with a command line read from a running process (those can hold secrets).
+- **Checked offscreen** (`XDESK_TEST=1`, which now also leaves displays and apps alone, since a
+  running desk owns them):
+  - Keys: rebinding by key and by Alt+wheel, a key moving over from another action, refusals (Esc;
+    R alone from any window), Alt+F5 reaching the binds file, reset and reset all.
+  - Menu: 1080p, then 1.5× by the slider and 1.6× by the wheel over it.
+  - Layouts: save "Work", move everything 15° right and 5° up, center where the head looks, open
+    "Work": every item back where it was. A layout with a closed app starts it from
+    `Alacritty.desktop`; delete asks first.
+  - desk.py's rebinding, against a stand-in `hyprctl`.
+
+Result in the glasses (the user's words): "it works."
 
 ## Starts that didn't hold
 
@@ -353,7 +411,9 @@ Learned the hard way, or read from the firmware as dangerous.
 | `tools/linux/desk/desk.py` | `--lsr`: the glasses' mode, 60 Hz, xdesk, host render on and off, undo |
 | `tools/linux/desk/xdesk.c` | `--host-render`: a pose to the glasses per IMU sample, a record per frame |
 | `tools/linux/desk/hostrender.c`, `.h` | the record's encoding and drawing; the pose stream |
-| `tools/linux/desk/app.c`, `.h` | the space: items, `Surface`, turn, tilt and roll, the space zoom, layout |
+| `tools/linux/desk/app.c`, `.h` | the space: items, `Surface`, turn, tilt and roll, the space zoom, layout, menus and panels |
+| `tools/linux/desk/keys.c`, `.h` | every action's keys: defaults, yours, the ones desk.py binds |
+| `tools/linux/desk/apps.c`, `.h` | a saved layout's apps started from their desktop entries |
 | `tools/linux/hostrender.py` | the control link, scene mode, LSR, the glasses' log, the watchdog |
 | `tools/linux/lsr/lsrcard.c`, `lsr.py` | the two-display test that proved the formats |
 | `docs/research/notes-lsr-host-render.md` | the research notes: addresses, confidence, logs |

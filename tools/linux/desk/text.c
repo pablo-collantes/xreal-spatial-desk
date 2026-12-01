@@ -7,7 +7,7 @@
 
 #define FONT "Sans"
 
-int text_render(const char *markup, float px, int wrap, TextImage *out) {
+int text_render(const char *markup, float px, int wrap, int box, TextImage *out) {
     memset(out, 0, sizeof *out);
     cairo_surface_t *probe = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
     cairo_t *cr = cairo_create(probe);
@@ -36,7 +36,8 @@ int text_render(const char *markup, float px, int wrap, TextImage *out) {
     cairo_arc(c, r, r, r, M_PI, 3 * M_PI / 2);
     cairo_close_path(c);
     cairo_set_source_rgba(c, 0.05, 0.06, 0.09, 0.82);
-    cairo_fill(c);
+    if (box) cairo_fill(c);
+    else cairo_new_path(c);
     cairo_set_source_rgb(c, 0.93, 0.93, 0.95);
     cairo_move_to(c, pad, pad);
     pango_cairo_update_layout(c, layout);

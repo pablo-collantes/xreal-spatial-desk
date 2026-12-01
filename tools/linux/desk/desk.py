@@ -40,13 +40,15 @@ and on to compare, and a recenter puts the eyes back in the middle. xvio's own l
 <state>/xvio.log. Build it first: tools/linux/vio/build.sh.
 
 While it runs these work from any window (added to Hyprland at start, removed at exit, and only
-where the key is free): Alt+L arrange the space with the mouse (Alt+L again or Esc: back to using
-it; Alt+Shift+E does the same), Alt+Shift+W the window used last into the space on a display of its
-own, or back onto the monitors, Alt+Shift+R recenter, Alt+Shift+C calibrate (glasses lying still on
-the desk), Alt+Shift+V pacing, Alt+Shift+H head-locked test, Alt+Shift+[ and ] prediction (the
-stabilizer's time constant while it's on), Alt+Shift+; and ' the stabilizer's catch-up,
-Alt+Shift+S stabilizer, Alt+Shift+6 6DoF (with --6dof), Alt+Shift+G the angle grid behind the
-items (off: black, which the glasses don't light, so only the items are seen), Alt+Shift+X quit.
+where the key is free): Alt+Q arrange the space with the mouse (Alt+Q again or Esc: back to using
+it), Alt+Shift+W the window used last into the space on a display of its own, or back onto the
+monitors, Alt+Shift+R recenter, Alt+Shift+C calibrate (glasses lying still on the desk),
+Alt+Shift+V pacing, Alt+Shift+H head-locked test, Alt+Shift+[ and ] prediction (the stabilizer's
+time constant while it's on), Alt+Shift+; and ' the stabilizer's catch-up, Alt+Shift+S stabilizer,
+Alt+Shift+6 6DoF (with --6dof), Alt+Shift+G the angle grid behind the items (off: black, which the
+glasses don't light, so only the items are seen), Alt+Shift+X quit. Those are the defaults: the keys
+panel (K while arranging) changes them, and xdesk writes the ones it has to
+$XDG_RUNTIME_DIR/xdesk.binds, which this binds, and binds again whenever it changes.
 
 A window in the space lives on a display of its own while the desk runs (a headless output named
 XDESK-n, see displays.c) and goes back to the monitors at exit; if xdesk died without putting them
@@ -86,19 +88,12 @@ VIO = os.path.join(os.path.dirname(HERE), "vio")
 VIO_PORT = 47290  # xvio -> xdesk, the head's pose (UDP on localhost)
 VIO_AFTER_S = 4  # the camera starts this long after the desk
 LSR_AFTER_S = 2  # host render this long after the desk: its frames carry their records by then
-MODMASK = {"ALT": 8, "ALT + SHIFT": 9}  # Hyprland's
-KEYS = [
-    ("ALT", "L", "arrange"), ("ALT + SHIFT", "E", "arrange"), ("ALT + SHIFT", "W", "add-window"),
-    ("ALT + SHIFT", "R", "recenter"), ("ALT + SHIFT", "C", "calibrate"), ("ALT + SHIFT", "V", "pacing"),
-    ("ALT + SHIFT", "H", "headlock"), ("ALT + SHIFT", "bracketleft", "predict-"),
-    ("ALT + SHIFT", "bracketright", "predict+"), ("ALT + SHIFT", "semicolon", "catch-"),
-    ("ALT + SHIFT", "apostrophe", "catch+"), ("ALT + SHIFT", "X", "quit"), ("ALT + SHIFT", "6", "6dof"),
-    ("ALT + SHIFT", "G", "grid"),
-    ("ALT + SHIFT", "S", None),  # the glasses' stabilizer: desk.py --toggle-stabilizer, which tells xdesk
-]
-# Keys the desk takes over while it runs, though bound already: the binding's own line in the
-# Hyprland config is run again at exit. Alt+L opens the glasses panel (pablo.xreal) otherwise.
-TAKE_OVER = {("ALT", "L")}
+MODBITS = {"SHIFT": 1, "CTRL": 4, "ALT": 8, "SUPER": 64}  # Hyprland's modmask
+# The one command whose key the desk takes over if it's bound already (the binding's own line in the
+# Hyprland config is run again at exit): without it there's no getting into the space to change it.
+TAKE_OVER = "arrange"
+# "stabilizer" is desk.py --toggle-stabilizer, which tells xdesk; the rest go into xdesk's FIFO.
+STABILIZER = "stabilizer"
 
 
 def hypr_env():
@@ -148,6 +143,20 @@ def key_name(mods, key):
     return mods.title().replace(" + ", "+") + "+" + key
 
 
+def binds_path(env):
+    return os.path.join(env.get("XDG_RUNTIME_DIR", "/tmp"), "xdesk.binds")
+
+
+def read_binds(path):
+    """xdesk's keys from any window, as its keys panel has them (keys.c writes them): (command,
+    modifiers, key) as Hyprland names them; None if there's no file."""
+    try:
+        with open(path) as f:
+            return [tuple(line.rstrip("\n").split("\t")) for line in f if line.count("\t") == 2]
+    except OSError:
+        return None
+
+
 def config_bind_line(mods, key):
     """The line in ~/.config/hypr/*.lua that binds [mods] + [key], to run again later; or None."""
     want = re.compile(r'^\s*(o\.bind|hl\.bind)\(\s*"' + re.escape(f"{mods} + {key}") + r'"\s*,.*\)\s*(--.*)?$', re.I)
@@ -159,41 +168,85 @@ def config_bind_line(mods, key):
     return None
 
 
-def bind_keys(env, skip=()):
-    """The desk's commands on keys nobody else uses (or taken over), but for the keys in [skip]; the
-    ones bound, to unbind later, and the config lines that bound the taken-over ones before."""
+def bind_keys(env, keys, skip=()):
+    """The desk's commands [keys] (read_binds) on keys nobody else uses (or taken over), but for the
+    commands in [skip]: the ones bound, to unbind later; the config lines that bound the taken-over
+    ones before; and the ones left out because they're taken."""
     taken = {(b["modmask"], b["key"].lower()) for b in json.loads(subprocess.check_output(["hyprctl", "binds", "-j"], env=env))}
     fifo = os.path.join(env.get("XDG_RUNTIME_DIR", "/tmp"), "xdesk.cmd")
-    bound, before = [], []
-    for mods, key, cmd in KEYS:
-        if key in skip:
+    bound, before, refused = [], [], []
+    for cmd, mods, key in keys:
+        if cmd in skip or not re.fullmatch(r"[\w+\- ]+", mods + key) or not re.fullmatch(r"[\w\-+]+", cmd):
             continue
-        if (MODMASK[mods], key.lower()) in taken:
-            line = config_bind_line(mods, key) if (mods, key) in TAKE_OVER else None
+        mask = sum(MODBITS.get(m.strip(), 0) for m in mods.split("+"))
+        if (mask, key.lower()) in taken:
+            line = config_bind_line(mods, key) if cmd == TAKE_OVER else None
             if not line:
                 print(f"{key_name(mods, key)} is taken; '{cmd}' only works in the desk's window")
+                refused.append((cmd, mods, key))
                 continue
             subprocess.run(["hyprctl", "eval", f'hl.unbind("{mods} + {key}")'], env=env, capture_output=True)
             before.append(line)
             print(f"{key_name(mods, key)} is the desk's while it runs (put back after: {line})")
-        if cmd is None:
+        if cmd == STABILIZER:
             shell = f"timeout 5 python3 -B {os.path.abspath(__file__)} --toggle-stabilizer"
         else:
             # A FIFO nobody reads would block the writer: timeout, and only if it's there.
             shell = f"timeout 1 sh -c '[ -p \"$0\" ] && echo {cmd} > \"$0\"' {fifo}"
-        lua = f'hl.bind("{mods} + {key}", hl.dsp.exec_cmd([[{shell}]]), {{ description = "xdesk: {cmd or 'stabilizer'}" }})'
+        lua = f'hl.bind("{mods} + {key}", hl.dsp.exec_cmd([[{shell}]]), {{ description = "xdesk: {cmd}" }})'
         subprocess.run(["hyprctl", "eval", lua], env=env, check=True, capture_output=True)
         bound.append((mods, key))
-    print("keys from any window: " + ", ".join(f"{key_name(m, k)} {c or 'stabilizer'}" for m, k, c in KEYS if (m, k) in bound))
-    return bound, before
+    print("keys from any window: " + ", ".join(f"{key_name(m, k)} {c}" for c, m, k in keys if (m, k) in bound))
+    return bound, before, refused
 
 
-def unbind_keys(env, bound, before):
+def unbind_keys(env, bound, before, quiet=False):
     for mods, key in bound:
         subprocess.run(["hyprctl", "eval", f'hl.unbind("{mods} + {key}")'], env=env, capture_output=True)
     for line in before:
         r = subprocess.run(["hyprctl", "eval", line], env=env, capture_output=True, text=True)
-        print(f"put back: {line}" if r.returncode == 0 else f"couldn't put back ({r.stdout.strip()}): {line}")
+        if not quiet or r.returncode != 0:
+            print(f"put back: {line}" if r.returncode == 0 else f"couldn't put back ({r.stdout.strip()}): {line}")
+
+
+class Binder:
+    """The keys from any window bound in Hyprland as xdesk has them: once its file appears, again
+    whenever it changes (the keys panel), and unbound at the end. Commands in [skip] are left out."""
+
+    def __init__(self, env, skip=()):
+        self.env, self.skip, self.path = env, skip, binds_path(env)
+        self.bound, self.before, self.seen = [], [], None
+        self.lock = threading.Lock()
+        self.stopping = threading.Event()
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self):
+        while not self.stopping.wait(0.5):
+            try:
+                stamp = os.stat(self.path).st_mtime_ns
+            except OSError:
+                continue
+            keys = read_binds(self.path) if stamp != self.seen else None
+            if keys is None:
+                continue
+            self.seen = stamp
+            with self.lock:
+                if self.stopping.is_set():
+                    return
+                unbind_keys(self.env, self.bound, self.before, quiet=True)
+                try:
+                    self.bound, self.before, refused = bind_keys(self.env, keys, self.skip)
+                except (OSError, ValueError, subprocess.CalledProcessError) as e:
+                    print(f"couldn't bind the desk's keys: {e}")
+                    self.bound, self.before, refused = [], [], []
+            for cmd, mods, key in refused:
+                tell_xdesk(f"toast {key_name(mods, key)} is Hyprland's already: {cmd} works only in the desk's window")
+
+    def stop(self):
+        self.stopping.set()
+        with self.lock:
+            unbind_keys(self.env, self.bound, self.before)
+            self.bound, self.before = [], []
 
 
 def take_back_displays(env):
@@ -425,8 +478,7 @@ def main():
         })
         keep_before(model, before)
     print(f"before: shape slot {before['aspect']}, mode {before['spatial']}, stabilizer {before['stabilizer']}, Hyprland {before_mode}")
-    bound, before_keys = [], []
-    vio = link = netlog = None
+    binder = vio = link = netlog = None
     want = flat_mode(model, args.hz)
     now_aspect = glasses(lambda c: c.get(xreal.GET_ASPECT).get(2, 0))
     if now_aspect == flat and mode_of(monitor) != safe:
@@ -456,8 +508,13 @@ def main():
         if not args.lsr:
             print(f"glasses: {shape_name} at {args.hz} Hz, {diagonal:.1f}\" at {distance:.1f} m, {math.degrees(2 * math.atan(tan_x)):.1f} degrees wide, Follow, stabilizer {'on' if args.stabilizer else 'off'} (xdesk sets the desk's size)")
         time.sleep(1)  # Hyprland settles the new mode before the window asks for it
-        # In host render the glasses' stabilizer does nothing: Alt+Shift+S is left alone.
-        bound, before_keys = bind_keys(env, skip=("S",) if args.lsr else ())
+        # The keys xdesk writes out as it starts. In host render the glasses' stabilizer does
+        # nothing: its key is left alone.
+        try:
+            os.remove(binds_path(env))
+        except OSError:
+            pass
+        binder = Binder(env, skip=(STABILIZER,) if args.lsr else ())
         own = ["--unit", unit(model)] if unit(model) else []
         cal = calibration(model)
         if args.lsr:
@@ -496,7 +553,8 @@ def main():
             stop_vio(vio)
         if before.get("lsr"):
             hostrender.stop(link, netlog, netlog=bool(netlog))
-        unbind_keys(env, bound, before_keys)
+        if binder:
+            binder.stop()
         try:
             take_back_displays(env)
         except (OSError, ValueError, subprocess.CalledProcessError) as e:

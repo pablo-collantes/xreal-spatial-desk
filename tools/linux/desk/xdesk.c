@@ -5,24 +5,24 @@
 // the same filter as the Android app's HeadTracker), learns when the glasses take each frame from
 // their frame clock (TCP 52996, one message per incoming DP frame, on the IMU's clock), and draws a
 // world-locked space of monitors and windows mirrored from Hyprland, on black: the glasses light no
-// black pixel, so the items alone are seen, in the room (G shows an angle grid behind them). The
+// black pixel, so the items alone are seen, in the room (the command grid shows an angle grid). The
 // space itself (what's in it, the mouse that arranges it, the glasses' picture size) is app.c.
 //
-// Two pacings, V to switch:
+// Two pacings, the command pacing to switch (Alt+Shift+V):
 //   vsync: swap every vblank; the pose is predicted [predict] ms past the moment of drawing.
 //   late:  wait until [margin] ms before the glasses' next frame, read the pose then, predicted
 //          [predict] ms past that frame's start. Less time between the IMU and the photons.
-// Tune [predict] by eye (the [ and ] keys) until the grid (G) stays put while the head turns: the
-// value that holds still is the real motion-to-photon time.
+// Tune [predict] by eye (predict+ and predict-, Alt+Shift+[ and ]) until the grid stays put while
+// the head turns: the value that holds still is the real motion-to-photon time.
 //
-// Keys in its window (it has the keyboard while the mouse is in the space): R recenter, V pacing,
-// H head-locked test (tracking off), [ ] predict -/+1 ms (the stabilizer's tau while it's on), ; '
-// its catch-up -/+1 degree, - = margin -/+0.5 ms, G grid, Ctrl+Q quit;
-// app.c has the space's. The same commands, one per line, from any window through the FIFO
-// $XDG_RUNTIME_DIR/xdesk.cmd: recenter, calibrate (the glasses lying still on the desk), pacing,
-// headlock, predict+, predict-, catch+, catch-, relearn (the head's axes), grid, stab-on, stab-off,
-// quit, and the space's: arrange, add-window, add-monitor, zoom-reset (desk.py binds them to keys).
-// Stats go to stdout every 2 s; each change is shown in view for 3 s.
+// Commands, one per line, from any window through the FIFO $XDG_RUNTIME_DIR/xdesk.cmd: recenter,
+// calibrate (the glasses lying still on the desk), pacing, headlock (tracking off: a head-locked
+// test), predict+, predict- (1 ms; the stabilizer's tau while it's on), catch+, catch- (its catch-up,
+// a degree), relearn (the head's axes), grid, 6dof, stab-on, stab-off, quit, and the space's:
+// arrange, add-window, add-monitor, zoom-reset, toast <text>. Hyprland sends them from the keys the
+// user chose (keys.c: xdesk writes them out, desk.py binds them); in xdesk's own window, which has
+// the keyboard while arranging, the same keys work too, and Ctrl+Q quits, - and = move the late
+// pacing's margin by 0.5 ms. Stats go to stdout every 2 s; each change is shown in view for 3 s.
 //
 // With the glasses' stabilizer on (desk.py --stabilizer, or stab-on), the X1 eases its picture
 // toward the head by itself; xdesk then draws from that eased pose (see STAB) and [ ] tune its
@@ -781,7 +781,7 @@ static uint64_t next_frame(uint64_t after, double *period_out) {
 // which answers in a millisecond; from xvio it takes only where the eyes are, moved since the
 // anchor (the start, or a recenter), into its own world through the two orientations of the same
 // IMU. Items are drawn from there: lean in and a window grows, step aside and the near ones move
-// against the far ones, as things in the room do. 6 or the command 6dof turns it off and on.
+// against the far ones, as things in the room do. The command 6dof turns it off and on.
 
 #define VIO_STALE_NS 300000000ull // older than this, the eyes stay where they last were
 #define VIO_JUMP_M 0.3f           // a step this big between datagrams is xvio starting over: anchor again
@@ -919,7 +919,7 @@ static void command(const char *c) {
 
 static void *fifo_thread(void *arg) {
     (void)arg;
-    char line[64];
+    char line[256];
     for (;;) {
         FILE *f = fopen(fifo_path, "r"); // blocks until a writer comes
         if (!f) return NULL;
@@ -1080,7 +1080,7 @@ int main(int argc, char **argv) {
     pthread_create(&t, NULL, frame_thread, NULL);
     if (vio_port) {
         pthread_create(&t, NULL, vio_thread, NULL);
-        printf("6dof: the head's position from xvio on UDP %d (6 turns it off and on)\n", vio_port);
+        printf("6dof: the head's position from xvio on UDP %d (the command 6dof turns it off and on)\n", vio_port);
     }
     if (headless) {
         // Tracking and timing, no window: stats every 2 s for [headless] seconds.
@@ -1127,6 +1127,7 @@ int main(int argc, char **argv) {
     SDL_HideCursor();
     if (host_render) app_host_render();
     app_init(win, mirror_output, tan_x, state_dir);
+    app_set_command_handler(command);
     if (host_render) hr_init();
     if (view_known) printf("drawing with the displays' axes from the factory calibration; the desk %+.1f deg from level\n", home_pitch());
     unsigned long shown = 0;
@@ -1136,7 +1137,7 @@ int main(int argc, char **argv) {
     float predict_ms = 8, margin_ms = 3, vsync_predict_ms = 20;
     SDL_GL_SetSwapInterval(late ? 0 : 1);
     uint64_t stats_at = now_ns(), frames = 0, missed = 0, last_target = 0;
-    printf("pacing: %s (V to switch)\n", late ? "late" : "vsync");
+    printf("pacing: %s (the command pacing switches)\n", late ? "late" : "vsync");
     if (host_render) printf("host render: the glasses hold the picture, %.1f degrees wide\n", 2 * atanf(tan_x) * 57.29578f);
     if (stab_on) printf("stabilizer on: drawing from its eased pose, tau %d ms, catch-up %d deg ([ ] and ; ' change them)\n", (int)tau_ms, (int)catch_deg);
 
@@ -1145,25 +1146,13 @@ int main(int argc, char **argv) {
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_QUIT) running = 0;
             if (app_event(&e) || e.type != SDL_EVENT_KEY_DOWN) continue;
-            // The keyboard reaches xdesk in space only, where letters are easy to hit: nothing here
-            // stops tracking, and quitting takes Ctrl+Q.
-            float *p = late ? &predict_ms : &vsync_predict_ms;
+            // The keyboard reaches xdesk while arranging only, where letters are easy to hit: the
+            // space's keys are app.c's (and the user's choice); what's left here can't stop
+            // tracking, and quitting takes Ctrl+Q.
             switch (e.key.key) {
             case SDLK_Q: if (e.key.mod & SDL_KMOD_CTRL) running = 0; break;
-            case SDLK_V: toggle_pacing(&late); break;
-            case SDLK_LEFTBRACKET: nudge(p, -1); break;
-            case SDLK_RIGHTBRACKET: nudge(p, 1); break;
-            case SDLK_SEMICOLON: nudge_catch(-1); break;
-            case SDLK_APOSTROPHE: nudge_catch(1); break;
             case SDLK_MINUS: margin_ms = fmaxf(0.5f, margin_ms - 0.5f); printf("margin %.1f ms\n", margin_ms); break;
             case SDLK_EQUALS: margin_ms += 0.5f; printf("margin %.1f ms\n", margin_ms); break;
-            case SDLK_R:
-                recenter_wanted = 1;
-                cmd_recentered = 1;
-                break;
-            case SDLK_H: cmd_headlock++; break;
-            case SDLK_G: cmd_grid++; break;
-            case SDLK_6: cmd_vio++; break;
             }
         }
 

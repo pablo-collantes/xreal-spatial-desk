@@ -7,15 +7,19 @@
 //          and works as it always does; the item shows it. At an item's edge it goes on to the
 //          next item that way, across the gap between them, or onto whatever nearer item is drawn
 //          over where it is. Nothing to click to get in or out.
-//   arrange (Alt+L, again or Esc to go back): the cursor is xdesk's own and lives in the world (the
+//   arrange (Alt+Q, again or Esc to go back): the cursor is xdesk's own and lives in the world (the
 //          real one is locked under xdesk's window on the glasses' output). Drag an item to move it,
-//          drag a corner to size it (and a side, once its shape is free), Shift+wheel to bring it
-//          closer or push it away, the wheel to zoom the view, Ctrl+wheel for the glasses' picture
-//          size, Ctrl+Shift+wheel for their distance. Right click: an item's shape, scale, curve.
-//          C curves or flattens, Del takes an item out, M adds a monitor, W the window used last.
-//          The arrows turn and tilt the item under the cursor, Q and E roll it (Shift: a degree at
-//          a time), 0 squares it to the viewer again. Double click: back to use, there.
-//          In host render the wheel zooms the space instead (see scale_space).
+//          drag a corner to size it (and a side, once its shape is free); right click for its
+//          resolution, scale and curve; double click: back to use, there. The rest is on keys of the
+//          user's choosing (keys.c; K opens the panel that changes them): by default Shift+wheel
+//          brings an item closer or pushes it away, the wheel zooms (in host render the space, see
+//          scale_space), the arrows turn and tilt it, Q and E roll it (Shift: a degree at a time),
+//          0 squares it, C curves it, Del takes it out, M adds a monitor, W the window used last,
+//          Ctrl+drag moves everything, A centres everything where the viewer looks, L opens the
+//          saved layouts.
+//
+// The keys panel and the layouts panel hang in the room where they were opened (panels below), drawn
+// into a picture of their own and shown like an item.
 //
 // Every item sits on a sphere around the head, facing it: a direction (yaw right of ahead, pitch
 // above the horizon, degrees), a distance and a width (metres, along the curve if it's curved:
@@ -23,11 +27,14 @@
 // own centre, if it has been (degrees from facing the viewer). The glasses show one picture to both
 // eyes, so a nearer item doesn't look nearer to the eyes, only bigger. The layout is kept in
 // <state>/layout, with the glasses' picture size and distance for the desk, and each window's
-// shape and scale: the next run puts the windows it finds back where they were.
+// shape and scale: the next run puts the windows it finds back where they were. Layouts saved by
+// name are the same lines in <state>/layouts/; opening one puts its windows back, starting the apps
+// of those not open (apps.c).
 #define _GNU_SOURCE
 #include "app.h"
 
 #include <GLES3/gl3.h>
+#include <dirent.h>
 #include <glib.h>
 #include <math.h>
 #include <pthread.h>
@@ -36,13 +43,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "apps.h"
 #include "capture.h"
 #include "displays.h"
 #include "glasses.h"
 #include "hypr.h"
+#include "keys.h"
 #include "text.h"
 
 #define MAX_ITEMS 16
@@ -63,6 +73,7 @@
 #define GLASSES_STEP 0.5f     // Ctrl+Shift+wheel: the glasses' distance, metres per notch
 #define MISSING_NS 3000000000ull
 #define RESTORE_NS 15000000000ull // after the start, windows from the layout are looked for this long
+#define LAUNCH_NS 30000000000ull  // and after a saved layout is opened, while their apps start
 #define LAYOUT_POLL_NS 250000000ull
 #define CURSOR_POLL_US 8000
 #define WARP_DELAY_NS 20000000ull
@@ -75,14 +86,20 @@
 #define DISPLAY_GAP 1000      // layout pixels between displays, so the cursor can't step from one to the next
 #define DISPLAY_W 1920        // a new window's display: 16:10
 #define DISPLAY_H 1200
-#define PIXEL_STEP 30         // display sizes are kept to these, so 0.75, 1.25, 1.5 and 2 divide them
+#define PIXEL_STEP 30         // a free shape's display is kept to these, so most scales divide it
 #define CURVE_STEPS 48
 #define TURN_STEP 5.0f        // arrows, Q and E: degrees per press (1 with Shift)
 #define MAX_TURN 75.0f        // turned or tilted further, it would be seen nearly edge on
 #define DEG 57.29578f
 
 static const float ACCENT[4] = {79 / 255.0f, 195 / 255.0f, 247 / 255.0f, 1};
-static const float SCALES[] = {0.75f, 1, 1.25f, 1.5f, 2};
+// A window's display, by the right-click menu.
+static const struct {
+    int w, h;
+    const char *note;
+} RESOLUTIONS[] = {{1280, 720, "720p"},   {1920, 1080, "1080p"},     {1920, 1200, "16:10"}, {2560, 1440, "1440p"},
+                   {2560, 1600, "16:10"}, {3440, 1440, "ultrawide"}, {3840, 2160, "4K"}};
+#define RESOLUTION_COUNT ((int)(sizeof RESOLUTIONS / sizeof *RESOLUTIONS))
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -118,6 +135,26 @@ static float wrap(float yaw) {
 static float clampf(float v, float lo, float hi) { return v < lo ? lo : v > hi ? hi : v; }
 static int round_to(float v, int step) { return (int)fmaxf((float)step, roundf(v / (float)step) * (float)step); }
 
+// A display's scale must leave it a whole number of points each way, in 120ths (as Wayland's
+// fractional scale has them): Hyprland picks a nearby one otherwise. These are the ones from 0.5 to 3
+// for [w] x [h] pixels, smallest first.
+#define MAX_STOPS 301
+static int scale_stops(int w, int h, float *out) {
+    int n = 0;
+    for (int k = 60; k <= 360; k++)
+        if ((w * 120) % k == 0 && (h * 120) % k == 0) out[n++] = (float)k / 120;
+    return n;
+}
+
+/** The scale for [w] x [h] nearest [s] (as a ratio). */
+static float clean_scale(int w, int h, float s) {
+    float stops[MAX_STOPS], best = 1;
+    int n = scale_stops(w, h, stops);
+    for (int i = 0; i < n; i++)
+        if (fabsf(logf(stops[i] / s)) < fabsf(logf(best / s))) best = stops[i];
+    return best;
+}
+
 // ---- the layout ----
 
 enum { OUTPUT, WINDOW };
@@ -132,6 +169,7 @@ typedef struct {
     float turn, tilt, roll; // degrees, about its centre: from facing the viewer
     int curved;
     int dormant;           // a window from the layout not found (yet): kept, not shown
+    uint64_t seek_until;   // looked for until then
     // A window's own display (displays.c).
     int px_w, px_h;        // its pixels
     float scale;           // asked of Hyprland
@@ -158,11 +196,12 @@ typedef struct {
 
 static Item items[MAX_ITEMS];
 static int item_count;
-static char layout_path[512], mirror_name[64] = "HDMI-A-1";
+static char layout_path[512], layouts_dir[512], mirror_name[64] = "HDMI-A-1";
 static float saved_size, saved_distance; // the glasses' size and distance for the desk, 0 if none yet
 static float space_zoom = 1;             // host render: how far the space has been zoomed (scale_space)
 static int glasses_applied, dirty;
 static uint64_t dirty_at, started_at;
+static int testing; // XDESK_TEST: offscreen, with someone's desk perhaps running: no displays, no apps
 
 static float aspect_of(const Item *it) {
     if (it->shape > 0) return it->shape;
@@ -286,14 +325,10 @@ static void sanitize(char *s) {
         if (*s == ' ' || *s == '\t' || *s == '\n') *s = '_';
 }
 
-static void save_layout(void) {
-    char tmp[600];
-    snprintf(tmp, sizeof tmp, "%s.tmp", layout_path);
-    FILE *f = fopen(tmp, "w");
-    if (!f) return;
+/** The items and the zoom, as the layout file has them. */
+static void write_items(FILE *f) {
     fprintf(f, "# xdesk layout (degrees, metres). output: name yaw pitch width distance curved turn tilt roll\n"
                "# window: stableID class title yaw pitch width distance curved pixels-wide pixels-high scale free-shape turn tilt roll\n");
-    if (saved_size > 0) fprintf(f, "glasses %.3f %.2f\n", saved_size, saved_distance);
     if (space_zoom != 1) fprintf(f, "zoom %.4f\n", space_zoom);
     for (int i = 0; i < item_count; i++) {
         Item *it = &items[i];
@@ -306,6 +341,15 @@ static void save_layout(void) {
                     it->scale, it->free_shape, it->turn, it->tilt, it->roll);
         }
     }
+}
+
+static void save_layout(void) {
+    char tmp[600];
+    snprintf(tmp, sizeof tmp, "%s.tmp", layout_path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    if (saved_size > 0) fprintf(f, "glasses %.3f %.2f\n", saved_size, saved_distance);
+    write_items(f);
     fclose(f);
     rename(tmp, layout_path);
     dirty = 0;
@@ -343,6 +387,54 @@ static void remove_item(int i) {
     touch();
 }
 
+/** A layout file's item line into [it] (zeroed first; a window is dormant until found): 1, else 0. */
+static int parse_item(const char *line, Item *it) {
+    char kind[16], key[64], cls[64] = "-", title[64] = "-";
+    float yaw, pitch, width, distance, scale = 1, turn = 0, tilt = 0, roll = 0;
+    int curved = 0, pw = DISPLAY_W, ph = DISPLAY_H, free_shape = 0;
+    memset(it, 0, sizeof *it);
+    if (sscanf(line, "%15s %63s", kind, key) < 2 || kind[0] == '#') return 0;
+    if (!strcmp(kind, "output") &&
+        sscanf(line, "%*s %*s %f %f %f %f %d %f %f %f", &yaw, &pitch, &width, &distance, &curved, &turn, &tilt, &roll) >= 4) {
+        it->kind = OUTPUT;
+    } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %63s %f %f %f %f %d %d %d %f %d %f %f %f", cls, title, &yaw, &pitch, &width,
+                                                 &distance, &curved, &pw, &ph, &scale, &free_shape, &turn, &tilt, &roll) >= 11) {
+        it->kind = WINDOW, it->dormant = 1;
+    } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %f %f %f %f", cls, &yaw, &pitch, &width, &distance) == 5) {
+        it->kind = WINDOW, it->dormant = 1; // before windows had displays
+        snprintf(title, sizeof title, "-");
+    } else {
+        return 0;
+    }
+    snprintf(it->key, sizeof it->key, "%s", key);
+    if (strcmp(cls, "-")) snprintf(it->cls, sizeof it->cls, "%s", cls);
+    if (strcmp(title, "-")) snprintf(it->title, sizeof it->title, "%s", title);
+    it->yaw = wrap(yaw), it->pitch = clampf(pitch, -MAX_PITCH, MAX_PITCH);
+    it->distance = clampf(distance, MIN_DISTANCE, MAX_DISTANCE), it->width = fmaxf(0.02f, width);
+    it->turn = clampf(turn, -MAX_TURN, MAX_TURN), it->tilt = clampf(tilt, -MAX_TURN, MAX_TURN), it->roll = wrap(roll);
+    it->curved = curved != 0;
+    it->px_w = (int)clampf((float)pw, 320, 7680) & ~1, it->px_h = (int)clampf((float)ph, 240, 4320) & ~1;
+    it->scale = clean_scale(it->px_w, it->px_h, clampf(scale, 0.5f, 3)), it->free_shape = free_shape != 0;
+    return 1;
+}
+
+/** Where [from] is and how it's shaped, onto [it]. */
+static void place_as(Item *it, const Item *from) {
+    it->yaw = from->yaw, it->pitch = from->pitch, it->width = from->width, it->distance = from->distance;
+    it->turn = from->turn, it->tilt = from->tilt, it->roll = from->roll, it->curved = from->curved;
+    if (it->kind == WINDOW) it->px_w = from->px_w, it->px_h = from->px_h, it->scale = from->scale, it->free_shape = from->free_shape;
+}
+
+/** An item from a layout file into the space. */
+static Item *adopt(const Item *from) {
+    Item *it = add_item(from->kind, from->key, from->cls[0] ? from->cls : NULL);
+    if (!it) return NULL;
+    snprintf(it->title, sizeof it->title, "%s", from->title);
+    place_as(it, from);
+    it->dormant = from->dormant;
+    return it;
+}
+
 static void load_layout(void) {
     FILE *f = fopen(layout_path, "r");
     if (!f) {
@@ -353,39 +445,13 @@ static void load_layout(void) {
     }
     char line[512];
     while (fgets(line, sizeof line, f)) {
-        char kind[16], key[64], cls[64], title[64];
-        float yaw, pitch, width, distance, size, metres, scale = 1, turn = 0, tilt = 0, roll = 0, z;
-        int curved = 0, pw = DISPLAY_W, ph = DISPLAY_H, free_shape = 0;
-        if (sscanf(line, "glasses %f %f", &size, &metres) == 2) {
-            saved_size = size, saved_distance = metres;
-            continue;
-        }
-        if (sscanf(line, "zoom %f", &z) == 1) {
-            space_zoom = clampf(z, ZOOM_MIN, ZOOM_MAX);
-            continue;
-        }
-        int n = sscanf(line, "%15s %63s", kind, key);
-        if (n < 2 || kind[0] == '#') continue;
-        Item *it = NULL;
-        if (!strcmp(kind, "output") &&
-            sscanf(line, "%*s %*s %f %f %f %f %d %f %f %f", &yaw, &pitch, &width, &distance, &curved, &turn, &tilt, &roll) >= 4) {
-            it = add_item(OUTPUT, key, NULL);
-        } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %63s %f %f %f %f %d %d %d %f %d %f %f %f", cls, title, &yaw, &pitch,
-                                                     &width, &distance, &curved, &pw, &ph, &scale, &free_shape, &turn, &tilt, &roll) >= 11) {
-            it = add_item(WINDOW, key, strcmp(cls, "-") ? cls : NULL);
-            if (it && strcmp(title, "-")) snprintf(it->title, sizeof it->title, "%s", title);
-        } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %f %f %f %f", cls, &yaw, &pitch, &width, &distance) == 5) {
-            it = add_item(WINDOW, key, strcmp(cls, "-") ? cls : NULL); // before windows had displays
-        }
-        if (!it) continue;
-        it->yaw = wrap(yaw), it->pitch = clampf(pitch, -MAX_PITCH, MAX_PITCH);
-        it->distance = clampf(distance, MIN_DISTANCE, MAX_DISTANCE), it->width = fmaxf(0.02f, width);
-        it->turn = clampf(turn, -MAX_TURN, MAX_TURN), it->tilt = clampf(tilt, -MAX_TURN, MAX_TURN), it->roll = wrap(roll);
-        it->curved = curved != 0;
-        if (it->kind == WINDOW) {
-            it->dormant = 1; // until its window is found
-            it->px_w = round_to(clampf((float)pw, 320, 7680), PIXEL_STEP), it->px_h = round_to(clampf((float)ph, 240, 4320), PIXEL_STEP);
-            it->scale = clampf(scale, 0.5f, 3), it->free_shape = free_shape != 0;
+        float size, metres, z;
+        Item parsed;
+        if (sscanf(line, "glasses %f %f", &size, &metres) == 2) saved_size = size, saved_distance = metres;
+        else if (sscanf(line, "zoom %f", &z) == 1) space_zoom = clampf(z, ZOOM_MIN, ZOOM_MAX);
+        else if (parse_item(line, &parsed)) {
+            Item *it = adopt(&parsed);
+            if (it) it->seek_until = started_at + RESTORE_NS;
         }
     }
     fclose(f);
@@ -509,6 +575,7 @@ static void name_display(Item *it) {
  * strip on a left edge that meets a right edge), each next one's on the one before's, and each
  * lower than the one before by a gap, so no two share an edge the cursor could cross by itself. */
 static void place_displays(void) {
+    if (testing) return;
     int right = 0, bottom = 0;
     for (int i = 0; i < monitor_count; i++)
         if (!is_display(monitors[i].name)) {
@@ -541,7 +608,7 @@ static void place_displays(void) {
 static void close_display(Item *it) {
     if (it->kind != WINDOW || !it->disp[0]) return;
     if (it->cap) capture_stop(it->cap), it->cap = NULL;
-    displays_close(it->disp, it->present ? it->address : "", it->home_ws);
+    if (!testing) displays_close(it->disp, it->present ? it->address : "", it->home_ws);
     it->disp[0] = 0, it->disp_state = DISPLAY_NONE, it->reachable = 0;
     it->sent_x = it->sent_y = it->sent_w = it->sent_h = 0, it->sent_scale = 0;
 }
@@ -557,10 +624,10 @@ static void give_display(Item *it, const HyprWindow *w) {
 
 /** Windows from the layout, looked for by their ID and then by class (and title) for a while. */
 static void find_dormant(void) {
-    if (now_ns() - started_at > RESTORE_NS) return;
+    uint64_t now = now_ns();
     for (int i = 0; i < item_count; i++) {
         Item *it = &items[i];
-        if (it->kind != WINDOW || !it->dormant) continue;
+        if (it->kind != WINDOW || !it->dormant || now > it->seek_until) continue;
         const HyprWindow *w = window_by_stable(it->key);
         if (!w && it->cls[0]) {
             for (int pass = 0; pass < 2 && !w; pass++)
@@ -695,7 +762,7 @@ static void gaze(float *d) { d[0] = -head[2], d[1] = -head[5], d[2] = -head[8]; 
 // ---- the mouse ----
 
 enum { USE, ARRANGE };
-enum { NONE, PRESS, MOVE, RESIZE };
+enum { NONE, PRESS, MOVE, RESIZE, MOVE_ALL, SLIDE, PANEL_MOVE };
 enum { LEFT, RIGHT, TOP, BOTTOM };
 static int mode = USE;
 static float cursor_yaw, cursor_pitch; // the world cursor, degrees
@@ -705,6 +772,7 @@ static float drag_px;
 static uint64_t last_click_at;
 static int last_click_item = -1;
 static float offset_yaw, offset_pitch;
+static Binding held;   // what holds MOVE_ALL: letting it go ends it
 // A resize keeps the opposite corner (or side) where it was, on the item as it was at the press.
 static Surface drag_frame;
 static float drag_fx, drag_fy, drag_hw, drag_hh, drag_width0;
@@ -713,16 +781,32 @@ static int drag_sx, drag_sy, drag_px_w0;
 static int desk_item = -1, warp_item = -1, prev_ok, prev_x, prev_y, focus_item = -1;
 static float desk_u = 0.5f, desk_v = 0.5f;
 static uint64_t warp_at, focus_at, rescued_at;
-// The right-click menu.
-enum { M_NONE, M_SHAPE, M_SCALE, M_CURVE, M_SQUARE, M_OUT };
+// The right-click menu: pages of rows, hung where it was opened.
+enum { PAGE_MAIN, PAGE_RESOLUTION, PAGE_SCALE };
+enum { M_NONE, M_PAGE, M_BACK, M_RESOLUTION, M_FREE, M_SCALE_HEAD, M_SLIDER, M_CURVE, M_SQUARE, M_OUT };
+#define MAX_ROWS 20
 typedef struct {
-    char text[160];
-    int action;
-    float value;
+    char text[200];
+    int action, value;
 } Row;
-static Row menu[16];
-static int menu_rows, menu_item = -1, menu_hover = -1;
-static float menu_anchor[3], menu_rect[16][4];
+static Row menu[MAX_ROWS];
+static int menu_rows, menu_item = -1, menu_hover = -1, menu_page;
+static float menu_anchor[3], menu_rect[MAX_ROWS][4];
+static float slide_scale, slider_x0, slider_w; // the scale page: its value while dragged; the track, screen pixels
+static void slide_motion(void);
+// The panels: the keys or the saved layouts, one at a time (panels below).
+enum { P_NONE, P_KEYS, P_LAYOUTS };
+static int panel_kind;
+static Item panel_item; // where it hangs, and its shape: drawn and aimed at as an item is
+static int panel_at(const float *d);
+static void panel_press(void);
+static void panel_open(int kind);
+static void panel_close(void);
+static int panel_key(const SDL_Event *e);
+static void panel_text(const char *text);
+static void (*command_handler)(const char *);
+
+void app_set_command_handler(void (*handler)(const char *)) { command_handler = handler; }
 
 /** Item [i] left: the indices that pointed at it point nowhere, the ones after it move down. */
 static void forget_index(int i) {
@@ -991,6 +1075,7 @@ static void leave_arrange(void) {
     if (mode != ARRANGE) return;
     mode = USE;
     drag = NONE, menu_rows = 0;
+    panel_close();
     SDL_SetWindowRelativeMouseMode(window, false);
     float d[3], u = 0.5f, v = 0.5f;
     int corner, side;
@@ -1214,6 +1299,47 @@ static void add_monitor(void) {
     app_toast("Every monitor is in the space");
 }
 
+/** Everything turned [dyaw] degrees about up and lifted [dpitch], together. */
+static void move_all_by(float dyaw, float dpitch) {
+    for (int i = 0; i < item_count; i++) {
+        items[i].yaw = wrap(items[i].yaw + dyaw);
+        items[i].pitch = clampf(items[i].pitch + dpitch, -MAX_PITCH, MAX_PITCH);
+    }
+    if (item_count) touch();
+}
+
+/** Everything moved together so its middle is where the viewer looks: across, the items' mean
+ * direction (each counted by its width); up, halfway between the lowest bottom and highest top. */
+static void center_all(void) {
+    float sx = 0, sz = 0, lo = 1e9f, hi = -1e9f, g[3];
+    int n = 0;
+    for (int i = 0; i < item_count; i++) {
+        Item *it = &items[i];
+        if (it->dormant) continue;
+        float w = angle_wide(it), half = degrees_tall(it) / 2;
+        sx += sinf(it->yaw / DEG) * w, sz += cosf(it->yaw / DEG) * w;
+        lo = fminf(lo, it->pitch - half), hi = fmaxf(hi, it->pitch + half);
+        n++;
+    }
+    if (!n) {
+        app_toast("Nothing in the space to center");
+        return;
+    }
+    gaze(g);
+    move_all_by(wrap(yaw_of(g) - atan2f(sx, sz) * DEG), clampf(pitch_of(g), -60, 60) - (lo + hi) / 2);
+    app_toast("Everything centred where you look");
+}
+
+static void start_move_all(const Binding *b) {
+    drag = MOVE_ALL, drag_item = -1, held = *b, menu_rows = 0;
+    printf("moving everything\n");
+}
+
+static void end_move_all(void) {
+    drag = NONE;
+    app_toast("Moved everything together");
+}
+
 // ---- arranging ----
 
 static void resize_to(const float *d) {
@@ -1244,8 +1370,20 @@ static void reshape_display(Item *it) {
     float per_metre = (float)drag_px_w0 / drag_width0;
     it->px_w = round_to(clampf(it->width * per_metre, 320, 7680), PIXEL_STEP);
     it->px_h = round_to(clampf(it->width / it->shape * per_metre, 240, 4320), PIXEL_STEP);
+    it->scale = clean_scale(it->px_w, it->px_h, it->scale);
     it->shape = 0;
     touch();
+}
+
+/** The menu row under world direction [d], as last drawn. */
+static void find_menu_hover(const float *d) {
+    float x, y;
+    menu_hover = -1;
+    if (menu_rows && project(d, &x, &y))
+        for (int k = 0; k < menu_rows; k++)
+            if (menu[k].action != M_NONE && menu[k].action != M_SCALE_HEAD && x >= menu_rect[k][0] && x < menu_rect[k][0] + menu_rect[k][2] &&
+                y >= menu_rect[k][1] && y < menu_rect[k][1] + menu_rect[k][3])
+                menu_hover = k;
 }
 
 static void space_motion(float dx, float dy) {
@@ -1257,6 +1395,7 @@ static void space_motion(float dx, float dy) {
     }
     float per_px = 2 * atanf(app_tan_x()) * DEG / (float)view_w;
     float stretch = 1 / fmaxf(0.2f, cosf((cursor_pitch + home) / DEG)); // a degree of yaw is shorter away from the horizon
+    float was_yaw = cursor_yaw, was_pitch = cursor_pitch;
     cursor_yaw = wrap(cursor_yaw + dx * per_px * stretch);
     cursor_pitch = clampf(cursor_pitch - dy * per_px, -MAX_PITCH, MAX_PITCH);
     drag_px += sqrtf(dx * dx + dy * dy);
@@ -1268,110 +1407,175 @@ static void space_motion(float dx, float dy) {
         touch();
     } else if (drag == RESIZE) {
         resize_to(d);
+    } else if (drag == MOVE_ALL) {
+        move_all_by(wrap(cursor_yaw - was_yaw), cursor_pitch - was_pitch);
+    } else if (drag == SLIDE) {
+        slide_motion();
+    } else if (drag == PANEL_MOVE) {
+        panel_item.yaw = wrap(cursor_yaw + offset_yaw), panel_item.pitch = clampf(cursor_pitch + offset_pitch, -MAX_PITCH, MAX_PITCH);
+    } else if (panel_at(d)) {
+        hover = -1, hover_corner = hover_side = -1; // the panel is over whatever is behind it
     } else {
         hover = item_at(d, &hover_corner, &hover_side, NULL, NULL);
     }
-    menu_hover = -1;
-    if (menu_rows && project(d, &x, &y))
-        for (int k = 0; k < menu_rows; k++)
-            if (menu[k].action != M_NONE && x >= menu_rect[k][0] && x < menu_rect[k][0] + menu_rect[k][2] && y >= menu_rect[k][1] &&
-                y < menu_rect[k][1] + menu_rect[k][3])
-                menu_hover = k;
+    find_menu_hover(d);
 }
 
-static void open_menu(int i) {
-    Item *it = &items[i];
-    menu_item = i, menu_rows = 0, menu_hover = -1;
-    cursor_dir(menu_anchor);
-    char *name = g_markup_escape_text(it->name[0] ? it->name : it->key, -1);
+static void add_row(const char *text, int action, int value) {
+    if (menu_rows >= MAX_ROWS) return;
     Row *r = &menu[menu_rows++];
-    snprintf(r->text, sizeof r->text, "<b>%.70s</b>", name);
-    r->action = M_NONE;
+    snprintf(r->text, sizeof r->text, "%.199s", text);
+    r->action = action, r->value = value;
+}
+
+/** Item [i]'s menu at [page]; hung where the cursor is when it opens. */
+static void open_menu(int i, int page) {
+    Item *it = &items[i];
+    if (menu_item != i || !menu_rows) cursor_dir(menu_anchor);
+    menu_item = i, menu_rows = 0, menu_hover = -1, menu_page = page;
+    char t[256], *name = g_markup_escape_text(it->name[0] ? it->name : it->key, -1);
+    int lw = (int)roundf((float)it->px_w / it->scale), lh = (int)roundf((float)it->px_h / it->scale);
+    if (page == PAGE_RESOLUTION) {
+        snprintf(t, sizeof t, "‹  <b>Resolution</b>  <span foreground='#a8b0c0'>%.60s</span>", name);
+        add_row(t, M_BACK, 0);
+        int preset = 0;
+        for (int k = 0; k < RESOLUTION_COUNT; k++) {
+            int on = !it->free_shape && it->px_w == RESOLUTIONS[k].w && it->px_h == RESOLUTIONS[k].h;
+            preset |= on;
+            snprintf(t, sizeof t, "%s  %d × %d   <span foreground='#a8b0c0'>%s</span>", on ? "●" : "○", RESOLUTIONS[k].w, RESOLUTIONS[k].h,
+                     RESOLUTIONS[k].note);
+            add_row(t, M_RESOLUTION, k);
+        }
+        if (it->free_shape || !preset)
+            snprintf(t, sizeof t, "●  Free: drag its corners and sides   <span foreground='#a8b0c0'>now %d × %d</span>", it->px_w, it->px_h);
+        else
+            snprintf(t, sizeof t, "○  Free: drag its corners and sides");
+        add_row(t, M_FREE, 0);
+    } else if (page == PAGE_SCALE) {
+        add_row("‹  <b>Scale</b>   <span foreground='#a8b0c0'>drag along it, or turn the wheel over it</span>", M_BACK, 0);
+        add_row("", M_SCALE_HEAD, 0); // drawn from slide_scale
+        add_row("", M_SLIDER, 0);
+        slide_scale = it->scale;
+    } else {
+        snprintf(t, sizeof t, "<b>%.70s</b>", name);
+        add_row(t, M_NONE, 0);
+        if (it->kind == WINDOW) {
+            snprintf(t, sizeof t, "Resolution   <b>%d × %d</b>%s   ›", it->px_w, it->px_h, it->free_shape ? "  (free)" : "");
+            add_row(t, M_PAGE, PAGE_RESOLUTION);
+            snprintf(t, sizeof t, "Scale   <b>%.4g×</b>   <span foreground='#a8b0c0'>lays out %d × %d</span>   ›", it->scale, lw, lh);
+            add_row(t, M_PAGE, PAGE_SCALE);
+        }
+        snprintf(t, sizeof t, "%s  Curved around you", it->curved ? "●" : "○");
+        add_row(t, M_CURVE, 0);
+        if (it->turn != 0 || it->tilt != 0 || it->roll != 0) {
+            snprintf(t, sizeof t, "Square to you  <span foreground='#a8b0c0'>(turned %.0f°, tilted %.0f°, rolled %.0f°)</span>", it->turn, it->tilt,
+                     it->roll);
+            add_row(t, M_SQUARE, 0);
+        }
+        add_row(it->kind == WINDOW ? "Back to the monitor" : "Out of the space", M_OUT, 0);
+    }
     g_free(name);
-    if (it->kind == WINDOW) {
-        r = &menu[menu_rows++];
-        snprintf(r->text, sizeof r->text, "<span foreground='#a8b0c0'>its display %d × %d, scale %.3g</span>", it->px_w, it->px_h, it->scale);
-        r->action = M_NONE;
-        int is169 = !it->free_shape && abs(it->px_w * 9 - it->px_h * 16) < 16 * PIXEL_STEP;
-        int is1610 = !it->free_shape && abs(it->px_w * 10 - it->px_h * 16) < 16 * PIXEL_STEP;
-        const struct { const char *text; float value; int on; } shapes[] = {
-            {"Shape 16:9", 16.0f / 9, is169}, {"Shape 16:10", 1.6f, is1610}, {"Shape free: drag corners and sides", 0, it->free_shape}};
-        for (int k = 0; k < 3; k++) {
-            r = &menu[menu_rows++];
-            snprintf(r->text, sizeof r->text, "%s  %s", shapes[k].on ? "●" : "○", shapes[k].text);
-            r->action = M_SHAPE, r->value = shapes[k].value;
-        }
-        for (int k = 0; k < 5; k++) {
-            r = &menu[menu_rows++];
-            snprintf(r->text, sizeof r->text, "%s  Scale %.3g×%s", fabsf(it->scale - SCALES[k]) < 0.01f ? "●" : "○", SCALES[k],
-                     SCALES[k] > 1 ? "  (bigger text)" : SCALES[k] < 1 ? "  (more room)" : "");
-            r->action = M_SCALE, r->value = SCALES[k];
-        }
-    }
-    r = &menu[menu_rows++];
-    snprintf(r->text, sizeof r->text, "%s  Curved around you", it->curved ? "●" : "○");
-    r->action = M_CURVE;
-    if (it->turn != 0 || it->tilt != 0 || it->roll != 0) {
-        r = &menu[menu_rows++];
-        snprintf(r->text, sizeof r->text, "Square to you  <span foreground='#a8b0c0'>(turned %.0f°, tilted %.0f°, rolled %.0f°)</span>", it->turn,
-                 it->tilt, it->roll);
-        r->action = M_SQUARE;
-    }
-    r = &menu[menu_rows++];
-    snprintf(r->text, sizeof r->text, "%s", it->kind == WINDOW ? "Back to the monitor" : "Out of the space");
-    r->action = M_OUT;
+}
+
+static void scale_toast(const Item *it, const char *what) {
+    char t[200];
+    snprintf(t, sizeof t, "%s%d × %d at %.4g×: the window lays out %d × %d", what, it->px_w, it->px_h, it->scale,
+             (int)roundf((float)it->px_w / it->scale), (int)roundf((float)it->px_h / it->scale));
+    app_toast(t);
+}
+
+/** A window's display at scale [s], or the nearest its pixels take. */
+static void set_scale(Item *it, float s) {
+    s = clean_scale(it->px_w, it->px_h, s);
+    if (s == it->scale) return;
+    it->scale = s;
+    touch();
+    scale_toast(it, "Scale: ");
+}
+
+/** A window's display at [w] x [h] pixels: as wide in the room as before, its height from the shape;
+ * the scale the nearest that divides it. */
+static void set_resolution(Item *it, int w, int h) {
+    it->px_w = w, it->px_h = h, it->free_shape = 0, it->shape = 0;
+    it->scale = clean_scale(w, h, it->scale);
+    keep_in_bounds(it);
+    touch();
+    scale_toast(it, "Resolution ");
+}
+
+/** The scale page's slider: the value under screen x [x]. Along it the scale goes as its log. */
+static float slider_value(float x) {
+    Item *it = &items[menu_item];
+    float f = clampf((x - slider_x0) / slider_w, 0, 1);
+    return clean_scale(it->px_w, it->px_h, expf(logf(0.5f) + f * (logf(3) - logf(0.5f))));
+}
+
+static void slide_motion(void) {
+    float d[3], x, y;
+    cursor_dir(d);
+    if (menu_item >= 0 && menu_item < item_count && project(d, &x, &y)) slide_scale = slider_value(x);
+}
+
+/** The wheel over the slider: the next scale up or down. */
+static void slide_step(int up) {
+    Item *it = &items[menu_item];
+    float stops[MAX_STOPS];
+    int n = scale_stops(it->px_w, it->px_h, stops), at = 0;
+    for (int k = 0; k < n; k++)
+        if (fabsf(stops[k] - it->scale) < fabsf(stops[at] - it->scale)) at = k;
+    at = up ? (at + 1 < n ? at + 1 : at) : (at > 0 ? at - 1 : 0);
+    if (n) set_scale(it, stops[at]);
+    slide_scale = it->scale;
 }
 
 static void menu_do(int k) {
     int i = menu_item;
-    menu_rows = 0;
-    if (i < 0 || i >= item_count) return;
+    if (i < 0 || i >= item_count) {
+        menu_rows = 0;
+        return;
+    }
     Item *it = &items[i];
     switch (menu[k].action) {
-    case M_SHAPE:
-        if (menu[k].value > 0) {
-            it->free_shape = 0;
-            it->px_h = round_to((float)it->px_w / menu[k].value, PIXEL_STEP);
-            app_toast(menu[k].value > 1.7f ? "Shape 16:9" : "Shape 16:10");
-        } else {
-            it->free_shape = 1;
-            app_toast("Shape free: drag a corner or a side to change it");
-        }
+    case M_PAGE: open_menu(i, menu[k].value); return;
+    case M_BACK: open_menu(i, PAGE_MAIN); return;
+    case M_RESOLUTION: set_resolution(it, RESOLUTIONS[menu[k].value].w, RESOLUTIONS[menu[k].value].h); break;
+    case M_FREE:
+        it->free_shape = 1;
         touch();
+        app_toast("Shape free: drag a corner or a side to change it (its pixels follow)");
         break;
-    case M_SCALE: {
-        it->scale = menu[k].value;
-        touch();
-        char t[96];
-        snprintf(t, sizeof t, "Scale %.3g×: the window lays out %d × %d", it->scale, (int)roundf((float)it->px_w / it->scale),
-                 (int)roundf((float)it->px_h / it->scale));
-        app_toast(t);
-        break;
-    }
     case M_CURVE: toggle_curve(i); break;
     case M_SQUARE: square_up(i); break;
     case M_OUT: take_out(i); break;
+    default: return;
     }
+    menu_rows = 0;
 }
 
+/** A left or right press, while arranging: the menu, a panel, or an item. */
 static void space_press(int button) {
     float d[3], u = 0.5f, v = 0.5f;
     cursor_dir(d);
-    hover = item_at(d, &hover_corner, &hover_side, &u, &v);
     if (menu_rows) {
         if (button == SDL_BUTTON_LEFT && menu_hover >= 0) {
-            menu_do(menu_hover);
+            if (menu[menu_hover].action == M_SLIDER) {
+                drag = SLIDE;
+                slide_motion();
+            } else {
+                menu_do(menu_hover);
+            }
             return;
         }
         menu_rows = 0;
         if (button == SDL_BUTTON_LEFT) return;
     }
-    if (button == SDL_BUTTON_MIDDLE) {
-        zoom_reset();
+    if (panel_at(d)) {
+        if (button == SDL_BUTTON_LEFT) panel_press();
         return;
     }
+    hover = item_at(d, &hover_corner, &hover_side, &u, &v);
     if (button == SDL_BUTTON_RIGHT) {
-        if (hover >= 0) open_menu(hover);
+        if (hover >= 0) open_menu(hover, PAGE_MAIN);
         return;
     }
     if (button != SDL_BUTTON_LEFT || hover < 0) return;
@@ -1394,9 +1598,21 @@ static void space_press(int button) {
 }
 
 static void space_release(int button) {
+    if (drag == MOVE_ALL && held.trigger == TRIG_BUTTON && held.code == button) {
+        end_move_all();
+        return;
+    }
     if (button != SDL_BUTTON_LEFT) return;
     int was = drag;
     drag = NONE;
+    if (was == SLIDE) {
+        if (menu_item >= 0 && menu_item < item_count) {
+            set_scale(&items[menu_item], slide_scale);
+            open_menu(menu_item, PAGE_SCALE);
+        }
+        return;
+    }
+    if (was == PANEL_MOVE || was == MOVE_ALL) return;
     if (drag_item < 0 || drag_item >= item_count) return;
     Item *it = &items[drag_item];
     if (was == PRESS) {
@@ -1419,22 +1635,134 @@ static void space_release(int button) {
     }
 }
 
-static void space_wheel(float notches) {
-    SDL_Keymod mods = SDL_GetModState();
-    static float whole; // the glasses go in steps: fine-grained wheels add up to one first
-    if ((mods & SDL_KMOD_CTRL) && host_render) {
-        app_toast("The glasses hold the picture at their displays' own angle: the wheel zooms the space");
-    } else if (mods & SDL_KMOD_CTRL) {
-        whole += notches;
-        float step = whole >= 1 ? 1 : whole <= -1 ? -1 : 0;
-        whole -= step;
-        if (step != 0 && (mods & SDL_KMOD_SHIFT)) glasses_distance_by(step);
-        else if (step != 0) glasses_size_by(step);
-    } else if (mods & SDL_KMOD_SHIFT) {
-        int i = drag != NONE ? drag_item : hover;
-        if (i >= 0 && i < item_count) distance_by(i, notches);
-        else app_toast("Shift+wheel: point at an item first");
-    } else zoom_by(notches);
+/** The glasses' picture size or distance by a wheel's turn: they go in steps, so a fine-grained
+ * wheel adds up to a whole one first. */
+static void glasses_step(Action a, float amount) {
+    static float whole[4];
+    if (host_render) {
+        app_toast("The glasses hold the picture at their displays' own angle: its size and distance aren't used");
+        return;
+    }
+    int k = (int)(a - K_GLASSES_SMALLER);
+    whole[k] += amount;
+    if (whole[k] < 1) return;
+    whole[k] = fminf(whole[k] - 1, 0.99f);
+    float step = a == K_GLASSES_SMALLER || a == K_GLASSES_NEARER ? -1 : 1;
+    if (a == K_GLASSES_SMALLER || a == K_GLASSES_BIGGER) glasses_size_by(step);
+    else glasses_distance_by(step);
+}
+
+/** Keys that go on while held. */
+static int repeats(Action a) {
+    return (a >= K_NEARER && a <= K_ZOOM_OUT) || (a >= K_TURN_LEFT && a <= K_ROLL_RIGHT) || (a >= K_GLASSES_SMALLER && a <= K_GLASSES_FARTHER);
+}
+
+/** Desk action [a], [amount] times (a wheel's notches), [fine] for a degree at a time. */
+static void do_action(Action a, float amount, int fine) {
+    int i = drag == MOVE || drag == RESIZE ? drag_item : hover;
+    int on = i >= 0 && i < item_count;
+    float step = (fine ? 1 : TURN_STEP) * amount;
+    if (!on && ((a >= K_NEARER && a <= K_FARTHER) || (a >= K_TURN_LEFT && a <= K_TAKE_OUT))) {
+        app_toast("Point at an item first");
+        return;
+    }
+    switch (a) {
+    case K_NEARER: distance_by(i, amount); break;
+    case K_FARTHER: distance_by(i, -amount); break;
+    case K_ZOOM_IN: zoom_by(amount); break;
+    case K_ZOOM_OUT: zoom_by(-amount); break;
+    case K_ZOOM_RESET: zoom_reset(); break;
+    case K_TURN_LEFT: orient_by(i, TURN, -step); break;
+    case K_TURN_RIGHT: orient_by(i, TURN, step); break;
+    case K_TILT_UP: orient_by(i, TILT, step); break;
+    case K_TILT_DOWN: orient_by(i, TILT, -step); break;
+    case K_ROLL_LEFT: orient_by(i, ROLL, -step); break;
+    case K_ROLL_RIGHT: orient_by(i, ROLL, step); break;
+    case K_SQUARE: square_up(i); break;
+    case K_CURVE: toggle_curve(i); break;
+    case K_TAKE_OUT: take_out(i); break;
+    case K_ADD_MONITOR: add_monitor(); break;
+    case K_ADD_LAST_WINDOW: toggle_window(); break;
+    case K_CENTER_ALL: center_all(); break;
+    case K_LAYOUTS:
+        if (panel_kind == P_LAYOUTS) panel_close();
+        else panel_open(P_LAYOUTS);
+        break;
+    case K_KEYS:
+        if (panel_kind == P_KEYS) panel_close();
+        else panel_open(P_KEYS);
+        break;
+    case K_GLASSES_SMALLER:
+    case K_GLASSES_BIGGER:
+    case K_GLASSES_NEARER:
+    case K_GLASSES_FARTHER: glasses_step(a, amount); break;
+    default: break;
+    }
+}
+
+/** Esc: out of whatever is open, one thing at a time, and then out of arranging. */
+static void escape(void) {
+    if (menu_rows) menu_rows = 0;
+    else if (drag != NONE) drag = NONE;
+    else if (panel_kind) panel_close();
+    else leave_arrange();
+}
+
+/** A key, button or wheel while arranging: what it's bound to. 1 if taken. */
+static int arrange_input(const SDL_Event *e) {
+    int key = e->type == SDL_EVENT_KEY_DOWN, repeat = key && e->key.repeat;
+    if (panel_key(e)) return 1; // a name being typed, or new keys awaited
+    if (key && e->key.key == SDLK_ESCAPE) {
+        if (!repeat) escape();
+        return 1;
+    }
+    Binding b;
+    if (!keys_from_event(e, &b)) return !key;
+    float amount = 1;
+    if (e->type == SDL_EVENT_MOUSE_WHEEL) {
+        float d[3];
+        cursor_dir(d);
+        find_menu_hover(d); // the menu may have changed under a still cursor
+        amount = fabsf(e->wheel.y != 0 ? e->wheel.y : e->wheel.x);
+        if (menu_rows && menu_hover >= 0 && menu[menu_hover].action == M_SLIDER && !b.mods) {
+            slide_step(b.trigger == TRIG_WHEEL_UP);
+            return 1;
+        }
+    }
+    int click = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && (b.code == SDL_BUTTON_LEFT || b.code == SDL_BUTTON_RIGHT);
+    if (click && !b.mods) {
+        space_press(b.code);
+        return 1;
+    }
+    Action a = keys_match(&b, 0);
+    int fine = 0;
+    if (a == K_COUNT && (b.mods & MOD_SHIFT)) {
+        // Shift with turn, tilt or roll: a degree at a time.
+        Binding plain = b;
+        plain.mods &= ~MOD_SHIFT;
+        Action p = keys_match(&plain, 0);
+        if (p >= K_TURN_LEFT && p <= K_ROLL_RIGHT) a = p, fine = 1;
+    }
+    if (a != K_COUNT) {
+        if (repeat && !repeats(a)) return 1;
+        if (keys_held(a)) {
+            if (!repeat) start_move_all(&b);
+        } else {
+            do_action(a, amount, fine);
+        }
+        return 1;
+    }
+    // The ones from any window, when Hyprland didn't take them first.
+    Action g = keys_match(&b, 1);
+    if (g != K_COUNT) {
+        if (!repeat && command_handler) command_handler(keys_id(g));
+        return 1;
+    }
+    if (click) {
+        space_press(b.code); // with a modifier nothing has
+        return 1;
+    }
+    return !key;
 }
 
 int app_event(const SDL_Event *e) {
@@ -1444,84 +1772,53 @@ int app_event(const SDL_Event *e) {
         return 1;
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         // Arranging without the lock (Hyprland refused it): the cursor went off onto a monitor.
-        if (mode == ARRANGE && !SDL_GetWindowRelativeMouseMode(window)) mode = USE, desk_item = -1, menu_rows = 0, drag = NONE;
+        if (mode == ARRANGE && !SDL_GetWindowRelativeMouseMode(window)) {
+            mode = USE, desk_item = -1, menu_rows = 0, drag = NONE;
+            panel_close();
+        }
+        return 1;
+    case SDL_EVENT_TEXT_INPUT:
+        if (mode == ARRANGE) panel_text(e->text.text);
         return 1;
     case SDL_EVENT_MOUSE_MOTION:
         if (mode == ARRANGE) space_motion(e->motion.xrel, e->motion.yrel);
         return 1;
-    case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (mode == ARRANGE) space_press(e->button.button);
-        return 1;
     case SDL_EVENT_MOUSE_BUTTON_UP:
         if (mode == ARRANGE) space_release(e->button.button);
         return 1;
-    case SDL_EVENT_MOUSE_WHEEL: {
-        float n = e->wheel.y != 0 ? e->wheel.y : e->wheel.x; // Shift turns some wheels sideways
-        if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) n = -n;
-        if (mode == ARRANGE && n != 0) space_wheel(n);
-        return 1;
-    }
-    case SDL_EVENT_KEY_DOWN:
-        if (mode != ARRANGE) return 0;
-        switch (e->key.key) {
-        case SDLK_ESCAPE:
-            if (menu_rows) menu_rows = 0;
-            else if (drag != NONE) drag = NONE;
-            else leave_arrange();
-            return 1;
-        case SDLK_L:
-            if (e->key.mod & SDL_KMOD_ALT) leave_arrange();
-            return 1;
-        case SDLK_DELETE:
-        case SDLK_BACKSPACE:
-            if (hover >= 0 && hover < item_count) take_out(hover);
-            return 1;
-        case SDLK_C:
-            if (hover >= 0 && hover < item_count) toggle_curve(hover);
-            return 1;
-        case SDLK_M: add_monitor(); return 1;
-        case SDLK_W: toggle_window(); return 1;
-        case SDLK_Z: zoom_reset(); return 1;
-        case SDLK_LEFT:
-        case SDLK_RIGHT:
-        case SDLK_UP:
-        case SDLK_DOWN:
-        case SDLK_Q:
-        case SDLK_E: {
-            int i = drag != NONE ? drag_item : hover;
-            SDL_Keycode k = e->key.key;
-            float step = (e->key.mod & SDL_KMOD_SHIFT) ? 1 : TURN_STEP;
-            if (e->key.mod & SDL_KMOD_CTRL) return 0; // Ctrl+Q is xdesk's quit
-            if (i < 0 || i >= item_count) app_toast("Point at an item first: the arrows turn and tilt it, Q and E roll it");
-            else if (k == SDLK_LEFT || k == SDLK_RIGHT) orient_by(i, TURN, k == SDLK_RIGHT ? step : -step);
-            else if (k == SDLK_UP || k == SDLK_DOWN) orient_by(i, TILT, k == SDLK_UP ? step : -step);
-            else orient_by(i, ROLL, k == SDLK_E ? step : -step);
-            return 1;
-        }
-        case SDLK_0:
-            if (hover >= 0 && hover < item_count) square_up(hover);
+    case SDL_EVENT_KEY_UP:
+        if (mode == ARRANGE && drag == MOVE_ALL && held.trigger == TRIG_KEY &&
+            (int)SDL_GetKeyFromScancode(e->key.scancode, SDL_KMOD_NONE, false) == held.code) {
+            end_move_all();
             return 1;
         }
         return 0;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (mode == ARRANGE) arrange_input(e);
+        return 1;
+    case SDL_EVENT_KEY_DOWN:
+        return mode == ARRANGE ? arrange_input(e) : 0;
     }
     return 0;
 }
 
 // ---- commands from the FIFO, run on the main thread ----
 
+#define MAX_COMMANDS 16
 static pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;
-static char cmd_queue[8][64];
+static char cmd_queue[MAX_COMMANDS][256];
 static int cmd_count;
 
 void app_command(const char *line) {
     pthread_mutex_lock(&cmd_lock);
-    if (cmd_count < 8) snprintf(cmd_queue[cmd_count++], sizeof cmd_queue[0], "%s", line);
+    if (cmd_count < MAX_COMMANDS) snprintf(cmd_queue[cmd_count++], sizeof cmd_queue[0], "%s", line);
     pthread_mutex_unlock(&cmd_lock);
 }
 
 static void run_command(const char *c) {
     if (!strcmp(c, "arrange") || !strcmp(c, "space")) {
-        // Alt+L: into arranging, or out of it onto what the cursor points at.
+        // Alt+Q: into arranging, or out of it onto what the cursor points at.
         if (mode == USE) enter_arrange("asked");
         else leave_arrange();
     } else if (!strcmp(c, "add-window")) {
@@ -1532,6 +1829,8 @@ static void run_command(const char *c) {
         zoom_reset();
     } else if (!strncmp(c, "size ", 5)) {
         glasses_set_size(strtof(c + 5, NULL));
+    } else if (!strncmp(c, "toast ", 6)) {
+        app_toast(c + 6); // desk.py's news
     } else {
         printf("unknown command '%s'\n", c);
     }
@@ -1545,12 +1844,13 @@ typedef struct {
     int w, h;
     uint64_t used;
 } Label;
-#define MAX_LABELS 48
+#define MAX_LABELS 256
 static Label labels[MAX_LABELS];
 
-static const Label *label(const char *markup, float px, int wrap_px) {
+/** [markup] at [px], wrapped at [wrap_px] (0: not), on its dark box if [box]. */
+static const Label *label_box(const char *markup, float px, int wrap_px, int box) {
     char key[600];
-    snprintf(key, sizeof key, "%.0f|%d|%s", px, wrap_px, markup);
+    snprintf(key, sizeof key, "%.0f|%d|%d|%s", px, wrap_px, box, markup);
     Label *free_slot = &labels[0];
     for (int i = 0; i < MAX_LABELS; i++) {
         if (labels[i].tex && !strcmp(labels[i].key, key)) {
@@ -1560,7 +1860,7 @@ static const Label *label(const char *markup, float px, int wrap_px) {
         if (labels[i].used < free_slot->used) free_slot = &labels[i];
     }
     TextImage img;
-    if (text_render(markup, px, wrap_px, &img) != 0) return NULL;
+    if (text_render(markup, px, wrap_px, box, &img) != 0) return NULL;
     Label *l = free_slot;
     if (!l->tex) glGenTextures(1, &l->tex);
     glBindTexture(GL_TEXTURE_2D, l->tex);
@@ -1573,6 +1873,20 @@ static const Label *label(const char *markup, float px, int wrap_px) {
     l->w = img.w, l->h = img.h, l->used = now_ns();
     text_free(&img);
     return l;
+}
+
+static const Label *label(const char *markup, float px, int wrap_px) { return label_box(markup, px, wrap_px, 1); }
+
+/** [a]'s keys as markup, for the eye; good for 32 calls at once. */
+static const char *kt(Action a) {
+    static char out[32][96];
+    static int at;
+    char t[64], *e, *o = out[at++ % 32];
+    keys_text(keys_get(a), t, sizeof t);
+    e = g_markup_escape_text(t, -1);
+    snprintf(o, sizeof out[0], "%s", e);
+    g_free(e);
+    return o;
 }
 
 static char toast_text[256];
@@ -1791,12 +2105,648 @@ static void upload(void *ctx, const uint8_t *px, int w, int h, int bgr) {
     it->tex_w = w, it->tex_h = h, it->bgr = bgr;
 }
 
+
+// ---- panels: the keys and the saved layouts, hung in the room where they were opened ----
+//
+// A panel is drawn into a picture of its own, a pixel to a pixel of the glasses where it opened, and
+// shown flat, facing the viewer, as an item is. Its controls are laid out as it's drawn: hits[] has
+// where each one was, in its pixels, for the cursor's ray to find. Drag it by anywhere else.
+
+enum { H_CLOSE = 1, H_CHIP, H_RESET, H_RESET_ALL, H_OPEN, H_OVER, H_DELETE, H_YES, H_NO, H_NEW, H_NAME_SAVE, H_NAME_CANCEL };
+#define HIT(kind, index) ((kind) << 8 | (index))
+#define PANEL_DISTANCE 1.0f
+#define CONFIRM_NS 4000000000ull
+typedef struct {
+    float x, y, w, h;
+    int id;
+} Hit;
+static Hit hits[160];
+static int hit_count, panel_hover = -1, panel_w, panel_h;
+static float pm[16]; // the panel's pixel matrix while it's drawn
+static GLuint panel_fbo, panel_tex;
+static int panel_tex_w, panel_tex_h;
+static int capturing = -1;         // the keys panel: the action whose new keys are awaited
+static uint64_t reset_all_at;      // Reset all, clicked once: again before CONFIRM_NS to do it
+static int confirm = -1, confirm_kind; // the layouts panel: the row asking Yes or No, and for what
+static int typing, typed_fresh;    // a name being typed (fresh: the first key replaces it)
+static char typed[48];
+
+// The keys panel's rows: what they do, their one or two actions, and where.
+enum { DESK_ROWS, GLOBAL_ROWS, TUNING_ROWS };
+#define NOT_HOST 8
+typedef struct {
+    const char *text;
+    Action a, b;
+    int where;
+} KeyRow;
+static const KeyRow KEY_ROWS[] = {
+    {"Nearer · farther", K_NEARER, K_FARTHER, DESK_ROWS},
+    {"Zoom in · out", K_ZOOM_IN, K_ZOOM_OUT, DESK_ROWS},
+    {"Zoom back to 1×", K_ZOOM_RESET, K_COUNT, DESK_ROWS},
+    {"Turn left · right", K_TURN_LEFT, K_TURN_RIGHT, DESK_ROWS},
+    {"Tilt up · down", K_TILT_UP, K_TILT_DOWN, DESK_ROWS},
+    {"Roll left · right", K_ROLL_LEFT, K_ROLL_RIGHT, DESK_ROWS},
+    {"Square it to you", K_SQUARE, K_COUNT, DESK_ROWS},
+    {"Curve it or flatten it", K_CURVE, K_COUNT, DESK_ROWS},
+    {"Take it out of the space", K_TAKE_OUT, K_COUNT, DESK_ROWS},
+    {"Add a monitor", K_ADD_MONITOR, K_COUNT, DESK_ROWS},
+    {"Add the window used last", K_ADD_LAST_WINDOW, K_COUNT, DESK_ROWS},
+    {"Move everything (hold it, move the mouse)", K_MOVE_ALL, K_COUNT, DESK_ROWS},
+    {"Center everything where you look", K_CENTER_ALL, K_COUNT, DESK_ROWS},
+    {"Layouts", K_LAYOUTS, K_COUNT, DESK_ROWS},
+    {"Keys (this panel)", K_KEYS, K_COUNT, DESK_ROWS},
+    {"Glasses picture smaller · bigger", K_GLASSES_SMALLER, K_GLASSES_BIGGER, DESK_ROWS | NOT_HOST},
+    {"Glasses picture nearer · farther", K_GLASSES_NEARER, K_GLASSES_FARTHER, DESK_ROWS | NOT_HOST},
+    {"Arrange the space, and back", K_ARRANGE, K_COUNT, GLOBAL_ROWS},
+    {"The window used last in or out", K_ADD_WINDOW, K_COUNT, GLOBAL_ROWS},
+    {"Recenter (face your front)", K_RECENTER, K_COUNT, GLOBAL_ROWS},
+    {"Calibrate (glasses lying still)", K_CALIBRATE, K_COUNT, GLOBAL_ROWS},
+    {"Angle grid", K_GRID, K_COUNT, GLOBAL_ROWS},
+    {"Quit the desk", K_QUIT, K_COUNT, GLOBAL_ROWS},
+    {"6DoF on and off", K_6DOF, K_COUNT, TUNING_ROWS},
+    {"Prediction − · +", K_PREDICT_DOWN, K_PREDICT_UP, TUNING_ROWS},
+    {"Pacing: vsync or late", K_PACING, K_COUNT, TUNING_ROWS},
+    {"Head-locked test", K_HEADLOCK, K_COUNT, TUNING_ROWS},
+    {"Stabilizer", K_STABILIZER, K_COUNT, TUNING_ROWS | NOT_HOST},
+    {"Stabilizer catch-up − · +", K_CATCH_DOWN, K_CATCH_UP, TUNING_ROWS | NOT_HOST},
+};
+#define KEY_ROW_COUNT ((int)(sizeof KEY_ROWS / sizeof *KEY_ROWS))
+#define KP_W 1400
+#define KP_TOP 150
+#define KP_ROW 36
+#define LP_W 1000
+#define LP_H 720
+#define LP_TOP 168
+#define LP_ROW 54
+#define LP_SHOWN 8
+
+static int shown_row(int k) { return !(KEY_ROWS[k].where & NOT_HOST) || !host_render; }
+
+static const char *row_text(int k) {
+    if (KEY_ROWS[k].a == K_ZOOM_IN && host_render) return "Zoom the space in · out";
+    return KEY_ROWS[k].text;
+}
+
+static const char *action_name(Action a) {
+    for (int k = 0; k < KEY_ROW_COUNT; k++)
+        if (KEY_ROWS[k].a == a || KEY_ROWS[k].b == a) return row_text(k);
+    return keys_id(a);
+}
+
+// ---- saved layouts: <state>/layouts/<name>.layout, a "name" line, then the layout's ----
+
+typedef struct {
+    char path[600], name[64];
+    int monitors, windows;
+    time_t at;
+} Saved;
+static Saved saved[32];
+static int saved_count;
+
+static int newest_first(const void *a, const void *b) {
+    time_t x = ((const Saved *)a)->at, y = ((const Saved *)b)->at;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void list_layouts(void) {
+    saved_count = 0;
+    DIR *dir = opendir(layouts_dir);
+    if (!dir) return;
+    struct dirent *e;
+    while ((e = readdir(dir)) && saved_count < 32) {
+        size_t n = strlen(e->d_name);
+        if (n < 8 || strcmp(e->d_name + n - 7, ".layout")) continue;
+        Saved *sv = &saved[saved_count];
+        snprintf(sv->path, sizeof sv->path, "%.300s/%.255s", layouts_dir, e->d_name);
+        FILE *f = fopen(sv->path, "r");
+        if (!f) continue;
+        snprintf(sv->name, sizeof sv->name, "%.*s", (int)(n - 7), e->d_name);
+        sv->monitors = sv->windows = 0;
+        char line[512];
+        Item it;
+        while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "name ", 5)) {
+                line[strcspn(line, "\r\n")] = 0;
+                snprintf(sv->name, sizeof sv->name, "%.63s", line + 5);
+            } else if (parse_item(line, &it)) {
+                if (it.kind == OUTPUT) sv->monitors++;
+                else sv->windows++;
+            }
+        }
+        fclose(f);
+        struct stat st;
+        sv->at = stat(sv->path, &st) == 0 ? st.st_mtime : 0;
+        saved_count++;
+    }
+    closedir(dir);
+    qsort(saved, (size_t)saved_count, sizeof *saved, newest_first);
+}
+
+/** The space as it is, kept as [name]: in [path], or a new file named after it. */
+static void save_named(const char *name, const char *path) {
+    char file[600], tmp[620];
+    mkdir(layouts_dir, 0755);
+    if (path) {
+        snprintf(file, sizeof file, "%s", path);
+    } else {
+        char slug[48];
+        int n = 0;
+        for (const char *c = name; *c && n < 40; c++) {
+            char ch = (char)((*c >= 'A' && *c <= 'Z') ? *c + 32 : *c);
+            int ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+            if (ok) slug[n++] = ch;
+            else if (n && slug[n - 1] != '-') slug[n++] = '-';
+        }
+        while (n && slug[n - 1] == '-') n--;
+        slug[n] = 0;
+        if (!n) snprintf(slug, sizeof slug, "layout");
+        for (int k = 1;; k++) {
+            if (k == 1) snprintf(file, sizeof file, "%s/%s.layout", layouts_dir, slug);
+            else snprintf(file, sizeof file, "%s/%s-%d.layout", layouts_dir, slug, k);
+            if (access(file, F_OK) != 0) break;
+        }
+    }
+    snprintf(tmp, sizeof tmp, "%s.tmp", file);
+    FILE *f = fopen(tmp, "w");
+    if (!f) {
+        app_toast("Couldn't write the layout");
+        return;
+    }
+    char clean[64];
+    snprintf(clean, sizeof clean, "%s", name);
+    clean[strcspn(clean, "\r\n")] = 0;
+    fprintf(f, "name %s\n", clean);
+    write_items(f);
+    fclose(f);
+    rename(tmp, file);
+    list_layouts();
+    int monitors = 0, windows = 0;
+    for (int i = 0; i < item_count; i++) items[i].kind == OUTPUT ? monitors++ : windows++;
+    char t[200];
+    snprintf(t, sizeof t, "Saved “%.40s”: %d monitor%s, %d window%s", clean, monitors, monitors == 1 ? "" : "s", windows, windows == 1 ? "" : "s");
+    app_toast(t);
+    printf("layout saved to %s\n", file);
+}
+
+/** An open window not in the space for an item: by its ID, then its class and title, then class. */
+static const HyprWindow *free_window(const char *key, const char *cls, const char *want_title) {
+    const HyprWindow *w = window_by_stable(key);
+    if (w && !in_space(WINDOW, w->stable)) return w;
+    for (int pass = 0; pass < 2 && cls[0]; pass++)
+        for (int k = 0; k < window_count; k++) {
+            char c[64], title[64];
+            snprintf(c, sizeof c, "%s", windows[k].cls), sanitize(c);
+            snprintf(title, sizeof title, "%.48s", windows[k].title), sanitize(title);
+            if (strcmp(c, cls) || in_space(WINDOW, windows[k].stable) || !windows[k].mapped) continue;
+            if (pass == 0 && strcmp(title, want_title)) continue;
+            return &windows[k];
+        }
+    return NULL;
+}
+
+/** Saved layout [index] into the space. What it shares with the space stays (moved where the
+ * layout has it): the same monitors, the same windows or ones of their class. The rest of the
+ * space leaves (windows back to the monitors); the rest of the layout comes in, its windows found
+ * among the open ones or their apps started and the windows looked for while they start. */
+static void open_saved(int index) {
+    if (!layout_ok) {
+        app_toast("Hyprland hasn't been read yet: try again");
+        return;
+    }
+    FILE *f = fopen(saved[index].path, "r");
+    if (!f) {
+        app_toast("Couldn't read that layout");
+        return;
+    }
+    static Item want[MAX_ITEMS];
+    int n = 0, of[MAX_ITEMS], taken[MAX_ITEMS] = {0};
+    float z = 1, zz;
+    char line[512];
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "zoom %f", &zz) == 1) z = clampf(zz, ZOOM_MIN, ZOOM_MAX);
+        else if (n < MAX_ITEMS && parse_item(line, &want[n])) n++;
+    }
+    fclose(f);
+    // The same output or window first, then a window of the same class (and title, first).
+    for (int k = 0; k < n; k++) {
+        of[k] = -1;
+        for (int i = 0; i < item_count && of[k] < 0; i++)
+            if (!taken[i] && items[i].kind == want[k].kind && !strcmp(items[i].key, want[k].key)) of[k] = i, taken[i] = 1;
+    }
+    for (int pass = 0; pass < 2; pass++)
+        for (int k = 0; k < n; k++)
+            for (int i = 0; i < item_count && of[k] < 0 && want[k].kind == WINDOW && want[k].cls[0]; i++)
+                if (!taken[i] && items[i].kind == WINDOW && !strcmp(items[i].cls, want[k].cls) && (pass || !strcmp(items[i].title, want[k].title)))
+                    of[k] = i, taken[i] = 1;
+    uint64_t now = now_ns();
+    for (int k = 0; k < n; k++)
+        if (of[k] >= 0) {
+            place_as(&items[of[k]], &want[k]);
+            items[of[k]].seek_until = now + LAUNCH_NS;
+        }
+    for (int i = item_count - 1; i >= 0; i--)
+        if (!taken[i]) remove_item(i);
+    for (int k = 0; k < n; k++)
+        if (of[k] < 0) {
+            Item *it = adopt(&want[k]);
+            if (it) it->seek_until = now + LAUNCH_NS;
+        }
+    // Windows not found: an open one now, else their apps started.
+    char started[160] = "";
+    for (int i = 0; i < item_count; i++) {
+        Item *it = &items[i];
+        if (it->kind != WINDOW || !it->dormant) continue;
+        const HyprWindow *w = free_window(it->key, it->cls, it->title);
+        if (w) {
+            snprintf(it->key, sizeof it->key, "%s", w->stable);
+            give_display(it, w);
+        } else if (it->cls[0] && apps_launch(it->cls) && strlen(started) + strlen(it->cls) + 3 < sizeof started) {
+            snprintf(started + strlen(started), sizeof started - strlen(started), "%s%s", started[0] ? ", " : "", it->cls);
+        }
+    }
+    space_zoom = z;
+    touch();
+    char t[300];
+    snprintf(t, sizeof t, "Layout “%.40s”: %d monitor%s, %d window%s%s%s", saved[index].name, saved[index].monitors, saved[index].monitors == 1 ? "" : "s",
+             saved[index].windows, saved[index].windows == 1 ? "" : "s", started[0] ? "; starting " : "", started);
+    app_toast(t);
+    printf("layout opened from %s\n", saved[index].path);
+    panel_close();
+}
+
+static void delete_saved(int index) {
+    char t[160];
+    snprintf(t, sizeof t, "Deleted “%.40s”", saved[index].name);
+    if (unlink(saved[index].path) == 0) app_toast(t);
+    list_layouts();
+}
+
+static void stop_typing(void) {
+    if (typing) SDL_StopTextInput(window);
+    typing = 0;
+}
+
+static void start_typing(void) {
+    typing = 1, typed_fresh = 1;
+    snprintf(typed, sizeof typed, "Layout %d", saved_count + 1);
+    SDL_StartTextInput(window);
+}
+
+static void save_typed(void) {
+    char *t = typed;
+    while (*t == ' ') t++;
+    for (int n = (int)strlen(t); n > 0 && t[n - 1] == ' '; n--) t[n - 1] = 0;
+    if (!*t) snprintf(typed, sizeof typed, "Layout %d", saved_count + 1), t = typed;
+    char name[48];
+    snprintf(name, sizeof name, "%s", t);
+    stop_typing();
+    save_named(name, NULL);
+}
+
+static void panel_text(const char *text) {
+    if (!typing) return;
+    if (typed_fresh) typed[0] = 0, typed_fresh = 0;
+    for (const char *c = text; *c; c++)
+        if ((unsigned char)*c >= 0x20 && strlen(typed) + 1 < sizeof typed - 4) {
+            size_t n = strlen(typed);
+            typed[n] = *c, typed[n + 1] = 0;
+        }
+}
+
+/** Typing a name, or new keys awaited: every key is for that. 1 if taken. */
+static int panel_key(const SDL_Event *e) {
+    if (typing) {
+        if (e->type != SDL_EVENT_KEY_DOWN) return 0;
+        SDL_Keycode k = e->key.key;
+        if (k == SDLK_ESCAPE) stop_typing();
+        else if (k == SDLK_RETURN || k == SDLK_KP_ENTER) save_typed();
+        else if (k == SDLK_BACKSPACE && typed_fresh) typed[0] = 0, typed_fresh = 0;
+        else if (k == SDLK_BACKSPACE) {
+            size_t n = strlen(typed);
+            while (n > 0 && ((unsigned char)typed[n - 1] & 0xC0) == 0x80) n--; // a whole UTF-8 letter
+            if (n > 0) n--;
+            typed[n] = 0;
+        }
+        return 1;
+    }
+    if (capturing < 0) return 0;
+    if (e->type == SDL_EVENT_KEY_DOWN && e->key.key == SDLK_ESCAPE) {
+        capturing = -1;
+        app_toast("Keys as they were");
+        return 1;
+    }
+    if (e->type == SDL_EVENT_KEY_DOWN && e->key.repeat) return 1;
+    Binding b;
+    if (!keys_from_event(e, &b)) return e->type == SDL_EVENT_KEY_DOWN; // a modifier alone: the rest is coming
+    if (b.trigger == TRIG_BUTTON && b.code == SDL_BUTTON_LEFT && !b.mods) {
+        capturing = -1; // a click elsewhere: as it was, and the click goes on
+        return 0;
+    }
+    Action lost, a = (Action)capturing;
+    char why[200], t[300], keys[64];
+    if (keys_set(a, &b, &lost, why, sizeof why) != 0) {
+        app_toast(why);
+        return 1;
+    }
+    keys_text(&b, keys, sizeof keys);
+    if (lost != K_COUNT) snprintf(t, sizeof t, "%s: %s   (it was “%s”'s, which has none now)", action_name(a), keys, action_name(lost));
+    else snprintf(t, sizeof t, "%s: %s%s", action_name(a), keys, keys_global(a) ? "   (from any window)" : "");
+    app_toast(t);
+    capturing = -1;
+    return 1;
+}
+
+static int panel_rows(int where) {
+    int n = 0;
+    for (int k = 0; k < KEY_ROW_COUNT; k++) n += (KEY_ROWS[k].where & 3) == where && shown_row(k);
+    return n;
+}
+
+static void panel_open(int kind) {
+    panel_close();
+    panel_kind = kind;
+    if (kind == P_KEYS) {
+        int left = panel_rows(DESK_ROWS), right = panel_rows(GLOBAL_ROWS) + panel_rows(TUNING_ROWS) + 2;
+        panel_w = KP_W, panel_h = KP_TOP + 40 + (left > right ? left : right) * KP_ROW + 90;
+    } else {
+        list_layouts();
+        panel_w = LP_W, panel_h = LP_H;
+    }
+    // Where the viewer looks, a panel pixel to a glasses pixel there.
+    float g[3], per_degree = (float)view_w / (2 * atanf(app_tan_x()) * DEG);
+    gaze(g);
+    memset(&panel_item, 0, sizeof panel_item);
+    panel_item.yaw = yaw_of(g), panel_item.pitch = clampf(pitch_of(g), -60, 60), panel_item.distance = PANEL_DISTANCE;
+    panel_item.width = width_for(0, (float)panel_w / per_degree / DEG, PANEL_DISTANCE);
+    panel_item.shape = (float)panel_w / (float)panel_h;
+    menu_rows = 0;
+    set_cursor_dir(g);
+    printf("panel: %s\n", kind == P_KEYS ? "keys" : "layouts");
+}
+
+static void panel_close(void) {
+    if (!panel_kind) return;
+    panel_kind = P_NONE, panel_hover = -1, capturing = -1, confirm = -1, reset_all_at = 0;
+    if (drag == PANEL_MOVE) drag = NONE;
+    stop_typing();
+}
+
+/** 1 if world direction [d] is on the panel; what's there in panel_hover. */
+static int panel_at(const float *d) {
+    float u, v, t;
+    panel_hover = -1;
+    if (!panel_kind || !hit_item(&panel_item, d, &u, &v, &t) || u < 0 || u > 1 || v < 0 || v > 1) return 0;
+    float x = u * (float)panel_w, y = v * (float)panel_h;
+    for (int k = hit_count - 1; k >= 0 && panel_hover < 0; k--)
+        if (x >= hits[k].x && x < hits[k].x + hits[k].w && y >= hits[k].y && y < hits[k].y + hits[k].h) panel_hover = hits[k].id;
+    return 1;
+}
+
+static void reset_row(int k) {
+    Action lost = K_COUNT, also = K_COUNT;
+    keys_reset(KEY_ROWS[k].a, &lost);
+    if (KEY_ROWS[k].b != K_COUNT) keys_reset(KEY_ROWS[k].b, &also);
+    char t[200];
+    if (lost == K_COUNT) lost = also;
+    if (lost != K_COUNT) snprintf(t, sizeof t, "%s: back to its keys   (“%s” has none now)", row_text(k), action_name(lost));
+    else snprintf(t, sizeof t, "%s: back to its keys", row_text(k));
+    app_toast(t);
+}
+
+/** A left press on the panel, on what panel_at found. */
+static void panel_press(void) {
+    int id = panel_hover, kind = id >> 8, index = id & 0xFF;
+    if (id < 0) {
+        drag = PANEL_MOVE, offset_yaw = wrap(panel_item.yaw - cursor_yaw), offset_pitch = panel_item.pitch - cursor_pitch;
+        return;
+    }
+    if (kind != H_YES && kind != H_NO) confirm = -1;
+    switch (kind) {
+    case H_CLOSE: panel_close(); break;
+    case H_CHIP: {
+        capturing = index;
+        char t[200];
+        snprintf(t, sizeof t, "%s: press the new keys, click a mouse button or turn the wheel   (Esc: as it was)", action_name((Action)index));
+        app_toast(t);
+        break;
+    }
+    case H_RESET: reset_row(index); break;
+    case H_RESET_ALL:
+        if (reset_all_at && now_ns() - reset_all_at < CONFIRM_NS) {
+            keys_reset_all();
+            reset_all_at = 0;
+            app_toast("Every key back to its default");
+        } else {
+            reset_all_at = now_ns();
+            app_toast("Click Reset all again to put every key back");
+        }
+        break;
+    case H_OPEN: open_saved(index); break;
+    case H_OVER:
+    case H_DELETE: confirm = index, confirm_kind = kind; break;
+    case H_YES:
+        if (confirm_kind == H_OVER) save_named(saved[index].name, saved[index].path);
+        else delete_saved(index);
+        confirm = -1;
+        break;
+    case H_NO: confirm = -1; break;
+    case H_NEW: start_typing(); break;
+    case H_NAME_SAVE: save_typed(); break;
+    case H_NAME_CANCEL: stop_typing(); break;
+    }
+}
+
+// Drawing, in the panel's pixels (top-left 0, 0).
+
+static void p_rect(float x, float y, float w, float h, const float *rgba) {
+    float c[4][3];
+    pixel_corners(x, y, w, h, c);
+    draw_quad(pm, c, 1, rgba, 0);
+}
+
+static void add_hit(float x, float y, float w, float h, int id) {
+    if (hit_count < (int)(sizeof hits / sizeof *hits)) hits[hit_count++] = (Hit){x, y, w, h, id};
+}
+
+/** Text with its glyphs' top-left at [x], [y] (its box's padding before it); its label. */
+static const Label *p_text(const char *markup, float px, float x, float y, int wrap) {
+    const Label *l = label_box(markup, px, wrap, 0);
+    float pad = ceilf(px * 0.45f);
+    if (l) draw_label_px(pm, l, x - pad, y - pad, 1);
+    return l;
+}
+
+/** A button: its box (lit, or brighter under the cursor), its text in the middle, its hit. */
+static void p_button(const char *markup, float x, float y, float w, float h, int id, int lit) {
+    float base[4] = {0.17f, 0.19f, 0.25f, 1}, under[4] = {ACCENT[0] * 0.5f, ACCENT[1] * 0.5f, ACCENT[2] * 0.5f, 1},
+          on[4] = {ACCENT[0] * 0.85f, ACCENT[1] * 0.85f, ACCENT[2] * 0.85f, 1};
+    p_rect(x, y, w, h, lit ? on : panel_hover == id ? under : base);
+    const Label *l = label_box(markup, 17, 0, 0);
+    if (l) draw_label_px(pm, l, roundf(x + w / 2 - (float)l->w / 2), roundf(y + h / 2 - (float)l->h / 2), 1);
+    add_hit(x, y, w, h, id);
+}
+
+static void p_title(const char *title) {
+    p_text(title, 30, 28, 22, 0);
+    p_button("✕", (float)panel_w - 28 - 44, 20, 44, 40, HIT(H_CLOSE, 0), 0);
+}
+
+static void draw_keys_panel(void) {
+    p_title("<b>Keys</b>");
+    p_button(reset_all_at && now_ns() - reset_all_at < CONFIRM_NS ? "<b>Click again: reset all</b>" : "Reset all", (float)panel_w - 28 - 44 - 16 - 250,
+             20, 250, 40, HIT(H_RESET_ALL, 0), reset_all_at && now_ns() - reset_all_at < CONFIRM_NS);
+    p_text("<span foreground='#c8d0e0'>Click a key, then press the new one: a key, a mouse button or a turn of the wheel, with any of "
+           "Ctrl, Alt, Shift and Super. Esc leaves it as it was; ↺ puts a row back. The ones from any window need Alt, Ctrl or Super.</span>",
+           17, 28, 82, panel_w - 56);
+    const float col_w = 655, chip_w = 168, chip_h = 30, dim[4] = {0.12f, 0.13f, 0.17f, 1};
+    for (int col = 0; col < 2; col++) {
+        float x = 28 + (float)col * (col_w + 34), y = KP_TOP;
+        for (int where = col ? GLOBAL_ROWS : DESK_ROWS; where <= (col ? TUNING_ROWS : DESK_ROWS); where++) {
+            static const char *HEADS[] = {"While arranging", "From any window", "Tuning"};
+            char head[96];
+            snprintf(head, sizeof head, "<b><span foreground='#4fc3f7'>%s</span></b>", HEADS[where]);
+            p_text(head, 19, x, y + 4, 0);
+            y += 40;
+            for (int k = 0; k < KEY_ROW_COUNT; k++) {
+                const KeyRow *r = &KEY_ROWS[k];
+                if ((r->where & 3) != where || !shown_row(k)) continue;
+                if ((int)((y - KP_TOP) / KP_ROW) % 2) p_rect(x - 8, y - 3, col_w + 16, KP_ROW, dim);
+                p_text(row_text(k), 18, x, y + 5, 0);
+                int changed = !keys_is_default(r->a) || (r->b != K_COUNT && !keys_is_default(r->b));
+                float cx = x + col_w - 40 - chip_w;
+                for (int c = r->b != K_COUNT ? 1 : 0; c >= 0; c--) {
+                    Action a = c ? r->b : r->a;
+                    char t[128];
+                    if (capturing == (int)a) snprintf(t, sizeof t, "<b>press…</b>");
+                    else snprintf(t, sizeof t, "%s", kt(a));
+                    p_button(t, cx, y, chip_w, chip_h, HIT(H_CHIP, a), capturing == (int)a);
+                    cx -= chip_w + 8;
+                }
+                if (changed) p_button("↺", x + col_w - 34, y, 34, chip_h, HIT(H_RESET, k), 0);
+                y += KP_ROW;
+            }
+            y += 14;
+        }
+    }
+    char foot[400];
+    snprintf(foot, sizeof foot,
+             "<span foreground='#a8b0c0'>Always: drag an item to move it, a corner to size it · right click: its menu · double click: use it there · "
+             "Esc: out of this, then back · Shift with turn, tilt or roll: 1° at a time. Kept in ~/.config/xreal-desk/keys.</span>");
+    p_text(foot, 16, 28, (float)panel_h - 62, panel_w - 56);
+}
+
+static void draw_layouts_panel(void) {
+    p_title("<b>Layouts</b>");
+    p_text("<span foreground='#c8d0e0'>The space as it is now, kept under a name: its monitors and windows, where each one is, and its zoom, "
+           "around the front you face when you recenter. Opening one puts it back: windows come from the open ones, or their apps are "
+           "started.</span>",
+           17, 28, 82, panel_w - 56);
+    float y = LP_TOP;
+    const float dim[4] = {0.12f, 0.13f, 0.17f, 1};
+    if (!saved_count) p_text("<span foreground='#a8b0c0'>Nothing saved yet.</span>", 19, 28, y + 12, 0);
+    for (int k = 0; k < saved_count && k < LP_SHOWN; k++, y += LP_ROW) {
+        Saved *sv = &saved[k];
+        if (k % 2) p_rect(20, y - 4, (float)panel_w - 40, LP_ROW, dim);
+        char t[300], when[48], *name = g_markup_escape_text(sv->name, -1);
+        strftime(when, sizeof when, "%e %b %H:%M", localtime(&sv->at));
+        snprintf(t, sizeof t, "<b>%.40s</b>   <span size='85%%' foreground='#a8b0c0'>%d monitor%s · %d window%s · %s</span>", name, sv->monitors,
+                 sv->monitors == 1 ? "" : "s", sv->windows, sv->windows == 1 ? "" : "s", when);
+        g_free(name);
+        p_text(t, 20, 32, y + 10, 0);
+        float bx = (float)panel_w - 28;
+        if (confirm == k) {
+            bx -= 90, p_button("No", bx, y + 4, 90, 38, HIT(H_NO, k), 0);
+            bx -= 10 + 200, p_button(confirm_kind == H_OVER ? "<b>Save over it?</b>" : "<b>Delete it?</b>", bx, y + 4, 200, 38, HIT(H_YES, k), 1);
+        } else {
+            bx -= 100, p_button("Delete", bx, y + 4, 100, 38, HIT(H_DELETE, k), 0);
+            bx -= 10 + 130, p_button("Save over", bx, y + 4, 130, 38, HIT(H_OVER, k), 0);
+            bx -= 10 + 100, p_button("<b>Open</b>", bx, y + 4, 100, 38, HIT(H_OPEN, k), 0);
+        }
+    }
+    if (saved_count > LP_SHOWN) {
+        char t[96];
+        snprintf(t, sizeof t, "<span foreground='#a8b0c0'>and %d older</span>", saved_count - LP_SHOWN);
+        p_text(t, 16, 32, y + 4, 0);
+    }
+    y = (float)panel_h - 150;
+    if (typing) {
+        char t[200], *name = g_markup_escape_text(typed, -1);
+        if (typed_fresh) snprintf(t, sizeof t, "Name:  <span background='#2a6f8f'>%s</span>▏", name);
+        else snprintf(t, sizeof t, "Name:  %s▏", name);
+        g_free(name);
+        const float field[4] = {0.03f, 0.04f, 0.06f, 1};
+        p_rect(28, y, (float)panel_w - 56 - 250, 48, field);
+        p_text(t, 21, 42, y + 12, 0);
+        p_button("<b>Save</b>", (float)panel_w - 28 - 240, y + 4, 120, 40, HIT(H_NAME_SAVE, 0), 1);
+        p_button("Cancel", (float)panel_w - 28 - 110, y + 4, 110, 40, HIT(H_NAME_CANCEL, 0), 0);
+    } else {
+        p_button("+   Save the space as a new layout", 28, y, (float)panel_w - 56, 48, HIT(H_NEW, 0), 0);
+    }
+    char foot[300];
+    snprintf(foot, sizeof foot,
+             "<span foreground='#a8b0c0'>Before saving: %s moves everything together, %s centers it where you look. Typing a name: Enter "
+             "saves, Esc doesn't.</span>",
+             kt(K_MOVE_ALL), kt(K_CENTER_ALL));
+    p_text(foot, 16, 28, (float)panel_h - 70, panel_w - 56);
+}
+
+/** The panel's picture, drawn again (its hover, the keys, the names change as it's used). */
+static void panel_render(void) {
+    GLint prev, vp[4];
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev);
+    glGetIntegerv(GL_VIEWPORT, vp);
+    if (!panel_fbo) glGenFramebuffers(1, &panel_fbo), glGenTextures(1, &panel_tex);
+    if (panel_tex_w != panel_w || panel_tex_h != panel_h) {
+        glBindTexture(GL_TEXTURE_2D, panel_tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, panel_w, panel_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        if (anisotropy > 1) glTexParameterf(GL_TEXTURE_2D, 0x84FE /* MAX_ANISOTROPY */, anisotropy);
+        glBindFramebuffer(GL_FRAMEBUFFER, panel_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, panel_tex, 0);
+        panel_tex_w = panel_w, panel_tex_h = panel_h;
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, panel_fbo);
+    glViewport(0, 0, panel_w, panel_h);
+    glUseProgram(quad_prog);
+    glBindVertexArray(vao);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    // Pixel y down the panel is up its picture's rows: row 0 is its top, as an item's is.
+    float m[16] = {2.0f / (float)panel_w, 0, 0, -1, 0, 2.0f / (float)panel_h, 0, -1, 0, 0, 1, 0, 0, 0, 0, 1};
+    memcpy(pm, m, sizeof pm);
+    const float edge[4] = {ACCENT[0] * 0.6f, ACCENT[1] * 0.6f, ACCENT[2] * 0.6f, 1}, back[4] = {0.07f, 0.08f, 0.11f, 1};
+    p_rect(0, 0, (float)panel_w, (float)panel_h, edge);
+    p_rect(3, 3, (float)panel_w - 6, (float)panel_h - 6, back);
+    hit_count = 0;
+    if (panel_kind == P_KEYS) draw_keys_panel();
+    else draw_layouts_panel();
+    glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)prev);
+    glViewport(vp[0], vp[1], vp[2], vp[3]);
+    glBindTexture(GL_TEXTURE_2D, panel_tex);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+}
+
 void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *state_dir) {
     window = win;
     base_tan_x = tan_x;
     started_at = now_ns();
+    testing = getenv("XDESK_TEST") != NULL;
     if (mirror && strcmp(mirror, "none")) snprintf(mirror_name, sizeof mirror_name, "%s", mirror);
     snprintf(layout_path, sizeof layout_path, "%s/layout", state_dir);
+    snprintf(layouts_dir, sizeof layouts_dir, "%s/layouts", state_dir);
+    // The keys: the user's own in <config>/xreal-desk/keys; the global ones for desk.py to bind.
+    char keys_path[512], binds_path[512];
+    const char *config = getenv("XDG_CONFIG_HOME"), *user_home = getenv("HOME"), *runtime = getenv("XDG_RUNTIME_DIR");
+    if (config) snprintf(keys_path, sizeof keys_path, "%s/xreal-desk/keys", config);
+    else snprintf(keys_path, sizeof keys_path, "%s/.config/xreal-desk/keys", user_home ? user_home : ".");
+    if (testing) snprintf(binds_path, sizeof binds_path, "%s/xdesk.binds", state_dir);
+    else snprintf(binds_path, sizeof binds_path, "%s/xdesk.binds", runtime ? runtime : "/tmp");
+    keys_init(keys_path, binds_path);
     sky_prog = program(SKY_VERTEX, SKY_FRAGMENT);
     u_sky_rot = glGetUniformLocation(sky_prog, "headToWorld"), u_sky_tan = glGetUniformLocation(sky_prog, "tanXY");
     u_sky_grid = glGetUniformLocation(sky_prog, "grid"), u_sky_phase = glGetUniformLocation(sky_prog, "phase");
@@ -1825,7 +2775,7 @@ void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *stat
     // Offscreen tests leave the glasses to the desk; in host render their picture size isn't used.
     if (!getenv("XDESK_TEST") && !host_render) glasses_start();
     if (hypr_init() == 0) {
-        displays_start();
+        if (!testing) displays_start(); // it takes back XDESK-n outputs: a running desk's, in a test
         pthread_t t;
         pthread_create(&t, NULL, hypr_thread, NULL);
         pthread_detach(t);
@@ -1836,7 +2786,7 @@ void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *stat
 
 int app_prepare(int w, int h) {
     view_w = w, view_h = h;
-    char queued[8][64];
+    char queued[MAX_COMMANDS][256];
     pthread_mutex_lock(&cmd_lock);
     int n = cmd_count;
     memcpy(queued, cmd_queue, sizeof queued);
@@ -1896,10 +2846,40 @@ static void mat_mul(const float *a, const float *b, float *o) {
         }
 }
 
+/** The scale page's slider at screen [x], [y]: a track along the scales from 0.5 to 3 (as their
+ * logs), a tick at each the display's pixels take, the knob at the one chosen. */
+static void draw_slider(const float *screen, float x, float y) {
+    if (menu_item < 0 || menu_item >= item_count) return;
+    const Item *it = &items[menu_item];
+    float stops[MAX_STOPS], q[4][3], lo = logf(0.5f), span = logf(3) - lo;
+    int n = scale_stops(it->px_w, it->px_h, stops);
+    const float box[4] = {0.05f, 0.06f, 0.09f, 0.82f}, track[4] = {0.45f, 0.48f, 0.55f, 1}, tick[4] = {0.7f, 0.72f, 0.78f, 1};
+    slider_x0 = x + 26, slider_w = 480;
+    pixel_corners(x, y, slider_w + 52, 70, q);
+    draw_quad(screen, q, 1, box, 0);
+    pixel_corners(slider_x0, y + 24, slider_w, 4, q);
+    draw_quad(screen, q, 1, track, 0);
+    for (int k = 0; k < n; k++) {
+        pixel_corners(roundf(slider_x0 + (logf(stops[k]) - lo) / span * slider_w) - 1, y + 17, 2, 18, q);
+        draw_quad(screen, q, 1, tick, 0);
+    }
+    static const float MARKS[] = {0.5f, 0.75f, 1, 1.5f, 2, 3};
+    for (int k = 0; k < 6; k++) {
+        char t[16];
+        snprintf(t, sizeof t, "%g×", MARKS[k]);
+        const Label *l = label_box(t, 14, 0, 0);
+        if (l) draw_label_px(screen, l, roundf(slider_x0 + (logf(MARKS[k]) - lo) / span * slider_w - (float)l->w / 2), y + 36, 0.9f);
+    }
+    float kx = slider_x0 + (logf(slide_scale) - lo) / span * slider_w;
+    pixel_corners(roundf(kx) - 7, y + 12, 14, 28, q);
+    draw_quad(screen, q, 1, ACCENT, 0);
+}
+
 void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
     memcpy(head, rot, sizeof head);
     view_w = w, view_h = h;
     float tx = app_tan_x(), ty = tx * (float)h / (float)w;
+    if (panel_kind && mode == ARRANGE) panel_render();
     glViewport(0, 0, w, h);
     glDisable(GL_BLEND);
     glUseProgram(sky_prog);
@@ -1962,6 +2942,11 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             }
         }
     }
+    // The open panel, over everything in the space.
+    if (panel_kind && mode == ARRANGE) {
+        glBindTexture(GL_TEXTURE_2D, panel_tex);
+        draw_surface(world, &panel_item, 0, 0, NULL, 0);
+    }
     // What's in the space and where, by each item, while arranging.
     if (mode == ARRANGE) {
         for (int i = 0; i < item_count; i++) {
@@ -1969,7 +2954,8 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             if (it->dormant) continue;
             char *name = g_markup_escape_text(it->name[0] ? it->name : it->key, -1), markup[512], extra[96] = "", turned[96] = "";
             if (it->kind == WINDOW && it->disp_state != DISPLAY_OPEN) snprintf(extra, sizeof extra, "  <span foreground='#f0b060'>(getting its display)</span>");
-            else if (it->kind == WINDOW && it->scale != 1) snprintf(extra, sizeof extra, " · scale %.3g", it->scale);
+            else if (it->kind == WINDOW && it->scale != 1) snprintf(extra, sizeof extra, " · %d×%d at %.4g×", it->px_w, it->px_h, it->scale);
+            else if (it->kind == WINDOW) snprintf(extra, sizeof extra, " · %d×%d", it->px_w, it->px_h);
             if (it->turn != 0 || it->tilt != 0 || it->roll != 0)
                 snprintf(turned, sizeof turned, " · turned %.0f° tilted %.0f° rolled %.0f°", it->turn, it->tilt, it->roll);
             snprintf(markup, sizeof markup, "<b>%.60s</b>  %.2f m · %.0f°%s%s%s", name, it->distance, degrees_wide(it), it->curved ? " · curved" : "",
@@ -1985,8 +2971,28 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
         // The menu, hung where it was opened.
         float ax, ay;
         if (menu_rows && project(menu_anchor, &ax, &ay)) {
-            float y = ay;
+            // Right of where it was opened, or left if it would go off the picture there.
+            float wide = menu_page == PAGE_SCALE ? 532 : 0, y = ay;
             for (int k = 0; k < menu_rows; k++) {
+                const Label *l = menu[k].action == M_SLIDER || menu[k].action == M_SCALE_HEAD ? NULL : label(menu[k].text, 21, 0);
+                if (l) wide = fmaxf(wide, (float)l->w);
+            }
+            if (ax + 14 + wide > (float)w && ax - 14 - wide >= 0) ax -= 28 + wide;
+            for (int k = 0; k < menu_rows; k++) {
+                if (menu[k].action == M_SLIDER) {
+                    draw_slider(screen, ax + 14, y);
+                    menu_rect[k][0] = slider_x0 - 12, menu_rect[k][1] = y, menu_rect[k][2] = slider_w + 24, menu_rect[k][3] = 70;
+                    y += 74;
+                    continue;
+                }
+                char head[200];
+                if (menu[k].action == M_SCALE_HEAD && menu_item >= 0 && menu_item < item_count) {
+                    const Item *it = &items[menu_item];
+                    snprintf(head, sizeof head, "<b>%.4g×</b>   lays out %d × %d   <span foreground='#a8b0c0'>%s</span>", slide_scale,
+                             (int)roundf((float)it->px_w / slide_scale), (int)roundf((float)it->px_h / slide_scale),
+                             slide_scale > 1 ? "bigger text" : slide_scale < 1 ? "more room" : "a point a pixel");
+                    snprintf(menu[k].text, sizeof menu[k].text, "%s", head);
+                }
                 const Label *l = label(menu[k].text, 21, 0);
                 if (!l) continue;
                 menu_rect[k][0] = ax + 14, menu_rect[k][1] = y, menu_rect[k][2] = (float)l->w, menu_rect[k][3] = (float)l->h;
@@ -2020,23 +3026,20 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
     float shown = glasses.known && glasses.size > 1 ? 1 / glasses.size : 1;
     float left = (float)w * (1 - shown) / 2 + 40, top = (float)h * (1 - shown) / 2 + 40, bottom = (float)h * (1 + shown) / 2 - 60;
     if (mode == ARRANGE) {
-        char markup[900];
-        if (host_render)
-            snprintf(markup, sizeof markup,
-                     "<b>Arranging</b>   the glasses hold the picture, %.0f° wide   space %.2gx\n"
-                     "<span size='80%%' foreground='#a8b0c0'>drag: move · corner: size · right click: shape, scale, curve · Shift+wheel: nearer/farther\n"
-                     "wheel: zoom the space · ←→ turn · ↑↓ tilt · Q E roll · 0 square (Shift: 1°) · C curve · Del out · M monitor · W window\n"
-                     "double click, Esc or Alt+L: back to using it</span>",
-                     2 * atanf(app_tan_x()) * DEG, space_zoom);
+        char markup[1600], state[160];
+        if (host_render) snprintf(state, sizeof state, "the glasses hold the picture, %.0f° wide   space %.2gx", 2 * atanf(app_tan_x()) * DEG, space_zoom);
         else if (glasses.known)
-            snprintf(markup, sizeof markup,
-                     "<b>Arranging</b>   glasses picture %.0f° wide (size %.2f, %.1f m)   zoom %.2gx\n"
-                     "<span size='80%%' foreground='#a8b0c0'>drag: move · corner: size · right click: shape, scale, curve · Shift+wheel: nearer/farther\n"
-                     "wheel: zoom · Ctrl+wheel: glasses size · Ctrl+Shift+wheel: glasses distance · C curve · Del out · M monitor · W window\n"
-                     "←→ turn · ↑↓ tilt · Q E roll · 0 square (Shift: 1°) · double click, Esc or Alt+L: back to using it</span>",
-                     glasses.degrees, glasses.size, glasses.distance, zoom);
-        else
-            snprintf(markup, sizeof markup, "<b>Arranging</b>   asking the glasses for their picture size…");
+            snprintf(state, sizeof state, "glasses picture %.0f° wide (size %.2f, %.1f m)   zoom %.2gx", glasses.degrees, glasses.size, glasses.distance, zoom);
+        else snprintf(state, sizeof state, "asking the glasses for their picture size…");
+        // The keys as they are now (the keys panel changes them).
+        snprintf(markup, sizeof markup,
+                 "<b>Arranging</b>   %s\n"
+                 "<span size='80%%' foreground='#a8b0c0'>drag: move · corner: size · right click: resolution, scale, curve · %s %s: nearer, farther · %s %s: zoom\n"
+                 "%s %s turn · %s %s tilt · %s %s roll · %s square · %s curve · %s out · %s monitor · %s window\n"
+                 "%s: move everything · %s: center it · %s: layouts · %s: keys · double click, Esc or %s: back to using it</span>",
+                 state, kt(K_NEARER), kt(K_FARTHER), kt(K_ZOOM_IN), kt(K_ZOOM_OUT), kt(K_TURN_LEFT), kt(K_TURN_RIGHT), kt(K_TILT_UP), kt(K_TILT_DOWN),
+                 kt(K_ROLL_LEFT), kt(K_ROLL_RIGHT), kt(K_SQUARE), kt(K_CURVE), kt(K_TAKE_OUT), kt(K_ADD_MONITOR), kt(K_ADD_LAST_WINDOW), kt(K_MOVE_ALL),
+                 kt(K_CENTER_ALL), kt(K_LAYOUTS), kt(K_KEYS), kt(K_ARRANGE));
         draw_label_px(screen, label(markup, 20, 0), left, top, 0.9f);
     }
     if (now_ns() < toast_until && toast_text[0]) {
