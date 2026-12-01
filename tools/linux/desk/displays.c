@@ -1,0 +1,333 @@
+// A window's own display, as HyperVNC pops a window out: a headless output sized and placed by a
+// monitor rule set before it's made (so it appears where it belongs, never where "auto" would put
+// it), a workspace rule with no gaps, border or rounding, and the window moved there silently. It
+// tiles alone under the display's own bar (Omarchy's bar comes up on every output, and draws over a
+// fullscreen window, so HyperVNC's fullscreen would hide the app's top under it): the bar's widgets
+// are there to click on every display. The scale is the output's: Hyprland draws at full
+// resolution and the app lays out in fewer, bigger points.
+//
+// Two things about this machine: a monitor without a rule of its own is placed "auto", right of the
+// rightmost, so a display out to the right shoves it along; every real monitor is pinned where it is
+// first. And lan-mouse puts its edge strip on any output whose left edge meets no other output's
+// right edge (x alone), so xdesk lays the displays out so every left edge meets one.
+#define _GNU_SOURCE
+#include "displays.h"
+
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "hypr.h"
+
+#define MAX_DISPLAYS 16
+#define MAX_OPS 64
+
+enum { OPEN, UPDATE, CLOSE, CLOSE_ALL };
+
+typedef struct {
+    int kind;
+    DisplaySpec spec;
+    int home_ws;
+} Op;
+
+typedef struct {
+    char name[16], address[24];
+    int ws, state;
+} Display;
+
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER, done = PTHREAD_COND_INITIALIZER;
+static Op ops[MAX_OPS];
+static int op_count, closed_all;
+static Display displays[MAX_DISPLAYS];
+static int display_count;
+
+// Real monitors as first pinned: put back there if a reload lets them go "auto" again.
+typedef struct {
+    char name[32];
+    int x, y, w, h;
+    float hz, scale;
+} Pin;
+static Pin pins[8];
+static int pin_count;
+
+static int is_ours(const char *name) { return !strncmp(name, "XDESK-", 6); }
+
+static Display *find(const char *name) {
+    for (int i = 0; i < display_count; i++)
+        if (!strcmp(displays[i].name, name)) return &displays[i];
+    return NULL;
+}
+
+static void set_state(const char *name, const char *address, int ws, int state) {
+    pthread_mutex_lock(&lock);
+    Display *d = find(name);
+    if (!d && display_count < MAX_DISPLAYS) d = &displays[display_count++];
+    if (d) {
+        snprintf(d->name, sizeof d->name, "%s", name);
+        snprintf(d->address, sizeof d->address, "%s", address);
+        d->ws = ws, d->state = state;
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+static void forget(const char *name) {
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < display_count; i++)
+        if (!strcmp(displays[i].name, name)) {
+            displays[i] = displays[--display_count];
+            break;
+        }
+    pthread_mutex_unlock(&lock);
+}
+
+static int monitors(HyprMonitor *out) { return hypr_monitors(out, HYPR_MAX_MONITORS); }
+
+/** The workspace windows go home to when theirs is unknown: the first real monitor's. */
+static int first_workspace(void) {
+    HyprMonitor m[HYPR_MAX_MONITORS];
+    int n = monitors(m);
+    for (int i = 0; i < n; i++)
+        if (!is_ours(m[i].name) && !strstr(m[i].description, "XREAL")) return m[i].workspace;
+    return n > 0 ? m[0].workspace : 1;
+}
+
+static void pin_monitor(const Pin *p) {
+    char lua[256];
+    snprintf(lua, sizeof lua, "hl.monitor({ output = \"%s\", mode = \"%dx%d@%.5g\", position = \"%dx%d\", scale = %.4g })", p->name,
+             p->w, p->h, p->hz, p->x, p->y, p->scale);
+    if (hypr_eval(lua) == 0) printf("displays: %s pinned at %d,%d\n", p->name, p->x, p->y);
+}
+
+/** Every real monitor but the glasses' (desk.py pins that) held where it was when first seen. */
+static void pin_real(void) {
+    HyprMonitor m[HYPR_MAX_MONITORS];
+    int n = monitors(m);
+    for (int i = 0; i < n; i++) {
+        if (is_ours(m[i].name) || strstr(m[i].description, "XREAL")) continue;
+        Pin *p = NULL;
+        for (int k = 0; k < pin_count; k++)
+            if (!strcmp(pins[k].name, m[i].name)) p = &pins[k];
+        if (!p) {
+            if (pin_count >= 8) continue;
+            p = &pins[pin_count++];
+            snprintf(p->name, sizeof p->name, "%s", m[i].name);
+            p->x = m[i].x, p->y = m[i].y, p->w = m[i].px_w, p->h = m[i].px_h, p->hz = m[i].hz, p->scale = m[i].scale;
+            pin_monitor(p);
+        } else if (p->x != m[i].x || p->y != m[i].y) {
+            pin_monitor(p); // a reload let it go
+        }
+    }
+}
+
+static int rule(const DisplaySpec *s) {
+    char lua[256];
+    snprintf(lua, sizeof lua, "hl.monitor({ output = \"%s\", mode = \"%dx%d@60\", position = \"%dx%d\", scale = %.4g })", s->name, s->w,
+             s->h, s->x, s->y, s->scale);
+    return hypr_eval(lua);
+}
+
+static int fullscreen(const char *address, int on) {
+    char lua[160];
+    snprintf(lua, sizeof lua, "hl.dsp.window.fullscreen_state({ internal = %d, client = 0, window = \"address:%.23s\" })", on ? 2 : 0, address);
+    return hypr_dispatch(lua);
+}
+
+static int move_window(const char *address, int ws) {
+    char lua[160];
+    snprintf(lua, sizeof lua, "hl.dsp.window.move({ window = \"address:%.23s\", workspace = %d, silent = true })", address, ws);
+    return hypr_dispatch(lua);
+}
+
+/** No gaps, border or rounding on [ws] (or back to normal): kept in a Lua global between evals. */
+static void bare_workspace(int ws, int on) {
+    char lua[400];
+    if (on)
+        snprintf(lua, sizeof lua,
+                 "XDESK_WSRULES = XDESK_WSRULES or {} local r = XDESK_WSRULES[%d] if r then r:set_enabled(true) else "
+                 "XDESK_WSRULES[%d] = hl.workspace_rule({ workspace = \"%d\", gaps_in = 0, gaps_out = 0, no_border = true, "
+                 "no_rounding = true }) end",
+                 ws, ws, ws);
+    else
+        snprintf(lua, sizeof lua, "local r = XDESK_WSRULES and XDESK_WSRULES[%d] if r then r:set_enabled(false) end", ws);
+    hypr_eval(lua);
+}
+
+/** The output [name] as Hyprland has it; 0 if it has none. */
+static int output(const char *name, HyprMonitor *out) {
+    HyprMonitor m[HYPR_MAX_MONITORS];
+    int n = monitors(m);
+    for (int i = 0; i < n; i++)
+        if (!strcmp(m[i].name, name)) {
+            *out = m[i];
+            return 1;
+        }
+    return 0;
+}
+
+static void open_display(const DisplaySpec *s) {
+    set_state(s->name, s->address, 0, DISPLAY_OPENING);
+    pin_real();
+    HyprMonitor m;
+    int made = 0;
+    if (rule(s) != 0) goto failed;
+    if (!output(s->name, &m)) {
+        char req[64];
+        snprintf(req, sizeof req, "output create headless %s", s->name);
+        if (hypr_ask(req) != 0) goto failed;
+        made = 1;
+        for (int i = 0; i < 40 && !output(s->name, &m); i++) usleep(25000);
+        if (!output(s->name, &m)) goto failed;
+    }
+    bare_workspace(m.workspace, 1);
+    fullscreen(s->address, 0); // a window fullscreen on its monitor would cover the bar here
+    if (move_window(s->address, m.workspace) != 0) goto failed;
+    set_state(s->name, s->address, m.workspace, DISPLAY_OPEN);
+    printf("displays: window %s on %s, %dx%d at scale %.4g, workspace %d\n", s->address, s->name, s->w, s->h, s->scale, m.workspace);
+    return;
+failed:
+    printf("displays: couldn't give window %s a display of its own\n", s->address);
+    if (made) {
+        char req[64];
+        snprintf(req, sizeof req, "output remove %s", s->name);
+        hypr_ask(req);
+    }
+    set_state(s->name, s->address, 0, DISPLAY_FAILED);
+}
+
+static void close_display(const char *name, const char *address, int home_ws) {
+    pthread_mutex_lock(&lock);
+    Display *d = find(name);
+    int ws = d ? d->ws : 0;
+    pthread_mutex_unlock(&lock);
+    if (address[0]) {
+        fullscreen(address, 0);
+        move_window(address, home_ws > 0 ? home_ws : first_workspace());
+    }
+    if (ws > 0) bare_workspace(ws, 0);
+    char req[64];
+    snprintf(req, sizeof req, "output remove %s", name);
+    hypr_ask(req);
+    forget(name);
+    printf("displays: %s closed, window %s back on workspace %d\n", name, address, home_ws);
+}
+
+/** What an earlier run left: its windows onto the first monitor, its outputs removed. */
+static void take_back_leftovers(void) {
+    HyprMonitor m[HYPR_MAX_MONITORS];
+    static HyprWindow w[HYPR_MAX_WINDOWS];
+    int n = monitors(m), nw = hypr_windows(w, HYPR_MAX_WINDOWS), home = first_workspace();
+    for (int i = 0; i < n; i++) {
+        if (!is_ours(m[i].name)) continue;
+        for (int k = 0; k < nw; k++)
+            if (w[k].monitor == m[i].id) fullscreen(w[k].address, 0), move_window(w[k].address, home);
+        bare_workspace(m[i].workspace, 0);
+        char req[64];
+        snprintf(req, sizeof req, "output remove %s", m[i].name);
+        hypr_ask(req);
+        printf("displays: took back %s, left by an earlier run\n", m[i].name);
+    }
+}
+
+static void *thread(void *arg) {
+    (void)arg;
+    take_back_leftovers();
+    for (;;) {
+        pthread_mutex_lock(&lock);
+        while (!op_count) pthread_cond_wait(&wake, &lock);
+        Op op = ops[0];
+        memmove(&ops[0], &ops[1], sizeof *ops * (size_t)--op_count);
+        pthread_mutex_unlock(&lock);
+        switch (op.kind) {
+        case OPEN: open_display(&op.spec); break;
+        case UPDATE:
+            pin_real();
+            rule(&op.spec);
+            break;
+        case CLOSE: close_display(op.spec.name, op.spec.address, op.home_ws); break;
+        case CLOSE_ALL:
+            for (;;) {
+                pthread_mutex_lock(&lock);
+                Display d = display_count ? displays[0] : (Display){0};
+                int any = display_count > 0;
+                pthread_mutex_unlock(&lock);
+                if (!any) break;
+                close_display(d.name, d.state == DISPLAY_OPEN ? d.address : "", op.home_ws);
+            }
+            pthread_mutex_lock(&lock);
+            closed_all = 1;
+            pthread_cond_broadcast(&done);
+            pthread_mutex_unlock(&lock);
+            break;
+        }
+    }
+    return NULL;
+}
+
+static void queue(int kind, const DisplaySpec *s, int home_ws) {
+    pthread_mutex_lock(&lock);
+    // A newer update for the same display replaces one not yet sent.
+    if (kind == UPDATE)
+        for (int i = 0; i < op_count; i++)
+            if (ops[i].kind == UPDATE && !strcmp(ops[i].spec.name, s->name)) {
+                ops[i].spec = *s;
+                pthread_mutex_unlock(&lock);
+                return;
+            }
+    if (op_count < MAX_OPS) {
+        static const DisplaySpec NO_SPEC;
+        ops[op_count++] = (Op){.kind = kind, .spec = s ? *s : NO_SPEC, .home_ws = home_ws};
+        if (kind == OPEN) {
+            // Opening as of now, before the thread gets to it.
+            Display *d = find(s->name);
+            if (!d && display_count < MAX_DISPLAYS) d = &displays[display_count++];
+            if (d) *d = (Display){.ws = 0, .state = DISPLAY_OPENING}, snprintf(d->name, sizeof d->name, "%s", s->name),
+                   snprintf(d->address, sizeof d->address, "%s", s->address);
+        }
+    }
+    pthread_cond_signal(&wake);
+    pthread_mutex_unlock(&lock);
+}
+
+static int started;
+
+void displays_start(void) {
+    if (started) return;
+    started = 1;
+    pthread_t t;
+    pthread_create(&t, NULL, thread, NULL);
+    pthread_detach(t);
+}
+
+void displays_open(const DisplaySpec *s) { queue(OPEN, s, 0); }
+void displays_update(const DisplaySpec *s) { queue(UPDATE, s, 0); }
+
+void displays_close(const char *name, const char *address, int home_ws) {
+    DisplaySpec s = {0};
+    snprintf(s.name, sizeof s.name, "%s", name);
+    snprintf(s.address, sizeof s.address, "%s", address);
+    queue(CLOSE, &s, home_ws);
+}
+
+void displays_close_all(void) {
+    if (!started) return;
+    queue(CLOSE_ALL, NULL, 0);
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 4;
+    pthread_mutex_lock(&lock);
+    while (!closed_all && pthread_cond_timedwait(&done, &lock, &until) == 0) {
+    }
+    pthread_mutex_unlock(&lock);
+}
+
+int displays_state(const char *name) {
+    pthread_mutex_lock(&lock);
+    Display *d = find(name);
+    int s = d ? d->state : DISPLAY_NONE;
+    pthread_mutex_unlock(&lock);
+    return s;
+}

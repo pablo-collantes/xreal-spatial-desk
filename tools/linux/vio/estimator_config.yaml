@@ -1,0 +1,113 @@
+%YAML:1.0 # OpenVINS reads this with cv::FileStorage, which needs this line first
+
+# xvio's OpenVINS settings for the XREAL Eye (one rolling-shutter camera, 1280x720, ~60 fps) and the
+# glasses' IMU (1000 Hz). make_config.py copies this next to the camera and IMU files it writes.
+# Starting points from OpenVINS's rs_d455 config (a mono colour camera with an IMU), changed where marked.
+
+verbosity: "WARNING" # ALL, DEBUG, INFO, WARNING, ERROR, SILENT
+
+use_fej: true
+integration: "rk4"
+use_stereo: false
+max_cameras: 1
+
+# The camera's calibration is the factory's scaled to the stream (a guess for the crop), so all three
+# are refined online.
+calib_cam_extrinsics: true
+calib_cam_intrinsics: true
+calib_cam_timeoffset: true
+calib_imu_intrinsics: false
+calib_imu_g_sensitivity: false
+
+# max_clones: (rs_d455: 11) a 20-frame window at 30 fps is 0.67 s, for more baseline from a head
+max_clones: 20
+max_slam: 50
+max_slam_in_update: 25
+max_msckf_in_update: 40
+dt_slam_delay: 1
+
+gravity_mag: 9.81
+
+feat_rep_msckf: "GLOBAL_3D"
+feat_rep_slam: "ANCHORED_MSCKF_INVERSE_DEPTH"
+feat_rep_aruco: "ANCHORED_MSCKF_INVERSE_DEPTH"
+
+try_zupt: false
+zupt_chi2_multipler: 0
+zupt_max_velocity: 0.1
+zupt_noise_multiplier: 10
+zupt_max_disparity: 0.5
+zupt_only_at_beginning: false
+
+# Initialisation: hold the glasses still for 2 s, then move them (a "jerk"); or, with init_dyn_use,
+# start while moving.
+init_window_time: 2.0
+# init_imu_thresh: the accelerometer's spread that counts as a jerk (rs_d455: 1.5); a hand lifting the
+# glasses gently gives 0.3-0.7, and at 0.5 tracking starts at the lift (a 90 s take closed to 2 cm)
+init_imu_thresh: 0.5
+# init_max_disparity: px of feature motion still counted as still (rs_d455: 10 at 848x480)
+init_max_disparity: 4.0
+init_max_features: 50
+
+# init_dyn_use: (rs_d455: false) a head is rarely still
+init_dyn_use: true
+init_dyn_mle_opt_calib: false
+init_dyn_mle_max_iter: 50
+init_dyn_mle_max_time: 0.05
+init_dyn_mle_max_threads: 6
+init_dyn_num_pose: 6
+init_dyn_min_deg: 10.0
+
+init_dyn_inflation_ori: 10
+init_dyn_inflation_vel: 100
+init_dyn_inflation_bg: 10
+init_dyn_inflation_ba: 100
+init_dyn_min_rec_cond: 1e-12
+
+init_dyn_bias_g: [ 0.0, 0.0, 0.0 ]
+init_dyn_bias_a: [ 0.0, 0.0, 0.0 ]
+
+record_timing_information: false
+record_timing_filepath: "/tmp/xvio_timing.txt"
+
+save_total_state: false
+filepath_est: "/tmp/xvio_estimate.txt"
+filepath_std: "/tmp/xvio_estimate_std.txt"
+filepath_gt: "/tmp/xvio_groundtruth.txt"
+
+use_klt: true
+num_pts: 200
+# fast_threshold: (rs_d455: 30) indoor, a desk
+fast_threshold: 20
+# grid_x: (rs_d455: 5) 16:9
+grid_x: 8
+grid_y: 5
+min_px_dist: 15
+knn_ratio: 0.70
+track_frequency: @TRACK_HZ@
+downsample_cameras: false
+num_opencv_threads: 4
+histogram_method: "HISTOGRAM"
+
+use_aruco: false
+num_aruco: 1024
+downsize_aruco: true
+
+up_msckf_sigma_px: 1
+up_msckf_chi2_multipler: 1
+up_slam_sigma_px: 1
+up_slam_chi2_multipler: 1
+up_aruco_sigma_px: 1
+up_aruco_chi2_multipler: 1
+
+use_mask: false
+
+# Triangulation. OpenVINS's defaults (a point may be at most 40 times as far as the camera moved
+# while seeing it; condition number 1e4) suit a drone; a head or a hand mostly turns, and with them
+# 271 of 286 frames updated with no features at all and the pose drifted kilometres. Measured on a
+# 90 s hand-held take (2026-11-30): with these it came back to its start within 5 cm of 7.6 m.
+fi_max_baseline: 500
+fi_max_cond_number: 1e6
+
+relative_config_imu: "kalibr_imu_chain.yaml"
+relative_config_imucam: "kalibr_imucam_chain.yaml"

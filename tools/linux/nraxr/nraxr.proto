@@ -1,0 +1,819 @@
+// Reconstructed NRAxr ("Frames") schema, from the parse tables (protobuf-lite TcParseTable) in the
+// XREAL One firmware 2.1.0.20261111160643 (pilot/bin/libnr_driver.so, the glasses' server) and its
+// compositor (libnr_flinger.so). Field numbers, types and nesting are exact (read from the tables);
+// names are not in the binaries and are recovered where a log string names them.
+//
+// Confidence per field: H = named by the glasses' own handler log; M = from log order or usage;
+// L = a guess from type and position; ? = unnamed. int32 vs enum, and int vs uint, are what the
+// table's format bits say; enum value names are not in the binaries.
+//
+// Service: /frames.service.Frames/StartStreaming, a bidi stream of
+// NRAxrEnvelopeRequestToFrames (host -> glasses) and NRAxrEnvelopeResponseFromFrames (glasses -> host).
+// The SDK in glassescontrol 3.1.0 (libnr_service.so) has an older copy: envelope fields 2..29 only,
+// no LsrTransport, and CompositionGetCapabilitiesResponse has an extra int32 = 4.
+//
+// NEVER send the Firmware* requests (envelope 23..26) or DeviceStateRebootDevice (30).
+syntax = "proto3";
+package proto;
+
+message NRAxrAudioGetCapabilitiesRequest {
+}
+
+message NRAxrAudioGetCapabilitiesResponse {
+  int32 f1 = 1;                                                                // ?
+  int32 f2 = 2;                                                                // ?
+  optional NRAxrAudioMicCapability f3 = 3;                                     // ?
+  optional NRAxrAudioSpeakerCapability f4 = 4;                                 // ?
+}
+
+message NRAxrAudioMicCapability {
+  repeated int32 f1 = 1;                                                       // ?
+  repeated uint32 f2 = 2;                                                      // ?
+  repeated int32 f3 = 3;                                                       // ?
+  bool f4 = 4;                                                                 // ?
+  bool f5 = 5;                                                                 // ?
+  bool f6 = 6;                                                                 // ?
+  bool f7 = 7;                                                                 // ?
+}
+
+message NRAxrAudioMicConfig {
+  int32 f1 = 1;                                                                // ?
+  uint32 f2 = 2;                                                               // ?
+  int32 f3 = 3;                                                                // ?
+  bool f4 = 4;                                                                 // ?
+  bool f5 = 5;                                                                 // ?
+  bool f6 = 6;                                                                 // ?
+  bool f7 = 7;                                                                 // ?
+}
+
+message NRAxrAudioSetAudioConfigRequest {
+  optional NRAxrAudioMicConfig f1 = 1;                                         // ?
+  optional NRAxrAudioSpeakerConfig f2 = 2;                                     // ?
+}
+
+message NRAxrAudioSetAudioConfigResponse {
+}
+
+message NRAxrAudioSpeakerCapability {
+  repeated int32 f1 = 1;                                                       // ?
+  repeated uint32 f2 = 2;                                                      // ?
+  repeated int32 f3 = 3;                                                       // ?
+  bool f4 = 4;                                                                 // ?
+}
+
+message NRAxrAudioSpeakerConfig {
+  int32 f1 = 1;                                                                // ?
+  uint32 f2 = 2;                                                               // ?
+  int32 f3 = 3;                                                                // ?
+  bool f4 = 4;                                                                 // ?
+}
+
+message NRAxrBlobBlobId {
+  int32 table = 1;                                                             // H log "table:{}, local_id:{}"
+  int64 local_id = 2;                                                          // H
+}
+
+message NRAxrBlobBlobInfo {
+  bytes name = 2;                                                              // M log order id, name, size, created, modified, mime_type, extra
+  int64 size = 3;                                                              // M
+  int64 created_timestamp_ms = 4;                                              // M
+  int64 modified_timestamp_ms = 5;                                             // M
+  optional NRAxrBlobBlobId id = 7;                                             // M
+  bytes mime_type = 8;                                                         // M
+  bytes extra = 9;                                                             // M
+}
+
+message NRAxrBlobDeleteBlobsRequest {
+  repeated NRAxrBlobBlobId f2 = 2;                                             // ?
+}
+
+message NRAxrBlobDeleteBlobsResponse {
+}
+
+message NRAxrBlobReceiveBlobRequest {
+  optional NRAxrBlobBlobId id = 2;                                             // H
+}
+
+message NRAxrBlobReceiveBlobResponse {
+  optional NRAxrBlobBlobInfo info = 1;                                         // M
+  bytes data = 2;                                                              // M
+}
+
+message NRAxrBlobStreamBlobRequest {
+  optional NRAxrBlobBlobId id = 1;                                             // H
+  int32 max_chunk_size = 2;                                                    // H
+}
+
+message NRAxrBlobStreamBlobResponse {
+  optional NRAxrBlobBlobInfo info = 1;                                         // M
+  int64 offset = 2;                                                            // M log "out_offset"
+  bytes chunk = 3;                                                             // M
+}
+
+message NRAxrCalibrationGetCalibrationRequest {
+}
+
+message NRAxrCalibrationGetCalibrationResponse {
+  optional NRAxrBlobBlobInfo calibration = 1;                                  // M a blob
+}
+
+message NRAxrCameraGetCapabilitiesRequest {
+}
+
+message NRAxrCameraGetCapabilitiesResponse {
+  int32 f1 = 1;                                                                // ?
+}
+
+message NRAxrCompositionGetCapabilitiesRequest {
+}
+
+message NRAxrCompositionGetCapabilitiesResponse {
+  int32 lsr = 1;                                                               // M pilot log "out_lsr"
+  int32 lens_correction = 2;                                                   // M pilot log "out_lens_correction"
+  repeated NRAxrCompositionHeadTracking head_tracking = 3;                     // M pilot log "out_head_tracking_size"
+  bool f5 = 5;                                                                 // ?
+  bool f6 = 6;                                                                 // ?
+  repeated NRAxrCompositionLsrTransport supported_lsr_transports = 7;          // M pilot "out_supported_lsr_transports_data"
+}
+
+message NRAxrCompositionGetHeadsetConfigRequest {
+}
+
+message NRAxrCompositionGetHeadsetConfigResponse {
+  optional NRAxrBlobBlobInfo config = 1;                                       // M a blob: fetch with Blob ReceiveBlob/StreamBlob
+}
+
+message NRAxrCompositionHeadTracking {
+  int32 f1 = 1;                                                                // ?
+  int64 f2 = 2;                                                                // ?
+  int64 f3 = 3;                                                                // ?
+  int32 f4 = 4;                                                                // ?
+  int32 f5 = 5;                                                                // ?
+}
+
+message NRAxrCompositionLsrTransport {
+  int32 location = 1;                                                          // H handler log "location:{}, type:{}, format:{}"
+  int32 type = 2;                                                              // H
+  int32 format = 3;                                                            // H
+}
+
+message NRAxrCompositionSetHeadTrackingReadMethod {
+  int32 method = 1;                                                            // L
+  int64 f2 = 2;                                                                // ?
+}
+
+message NRAxrCompositionSetLsrTransportRequest {
+  optional NRAxrCompositionLsrTransport transport = 1;                         // M
+}
+
+message NRAxrCompositionSetLsrTransportResponse {
+}
+
+message NRAxrCrashReportWatchCrashReportsRequest {
+}
+
+message NRAxrCrashReportWatchCrashReportsResponse {
+  int64 f1 = 1;                                                                // ?
+  repeated NRAxrBlobBlobInfo f2 = 2;                                           // ?
+}
+
+message NRAxrDeviceStateAudioMuteValue {
+  bool f1 = 1;                                                                 // ?
+}
+
+message NRAxrDeviceStateAudioVolumeValue {
+  uint32 f1 = 1;                                                               // ?
+}
+
+message NRAxrDeviceStateAutoBrightnessModeValue {
+  bool f1 = 1;                                                                 // ?
+}
+
+message NRAxrDeviceStateBatteryChargeValue {
+  uint32 f1 = 1;                                                               // ?
+  bool f2 = 2;                                                                 // ?
+}
+
+message NRAxrDeviceStateDevicePowerStatusValue {
+  int32 f1 = 1;                                                                // ?
+}
+
+message NRAxrDeviceStateDeviceValue {
+  bytes f1 = 1;                                                                // ?
+  bytes f2 = 2;                                                                // ?
+}
+
+message NRAxrDeviceStateDeviceWearStateValue {
+  bool f1 = 1;                                                                 // ?
+}
+
+message NRAxrDeviceStateDisplayBrightnessValue {
+  uint32 f1 = 1;                                                               // ?
+}
+
+message NRAxrDeviceStateDisplayDimmingValue {
+  uint32 f1 = 1;                                                               // ?
+  optional NRAxrDisplayDetailedDimmingLevel f2 = 2;                            // ?
+}
+
+message NRAxrDeviceStateDisplayPowerModeValue {
+  int32 f1 = 1;                                                                // ?
+}
+
+message NRAxrDeviceStateGetCapabilitiesRequest {
+}
+
+message NRAxrDeviceStateGetCapabilitiesResponse {
+  map<int32, NRAxrDeviceStateKeyMetadata> f1 = 1;                              // ?
+}
+
+message NRAxrDeviceStateKeyMetadata {
+  bool f1 = 1;                                                                 // ?
+}
+
+message NRAxrDeviceStateKeyMetadataMapEntry {
+  uint32 f1 = 1;                                                               // ?
+  optional NRAxrDeviceStateKeyMetadata f2 = 2;                                 // ?
+}
+
+message NRAxrDeviceStateLsrTransportValue {
+  optional NRAxrCompositionLsrTransport f1 = 1;                                // ?
+}
+
+message NRAxrDeviceStateObserveStateRequest {
+}
+
+message NRAxrDeviceStateObserveStateResponse {
+  uint32 f1 = 1;                                                               // ?
+  optional NRAxrDeviceStateValue f2 = 2;                                       // ?
+}
+
+message NRAxrDeviceStatePrivacyLedValue {
+  bool f1 = 1;                                                                 // ?
+  int32 f2 = 2;                                                                // ?
+}
+
+message NRAxrDeviceStateProductInfoValue {
+  bytes f1 = 1;                                                                // ?
+  bytes f2 = 2;                                                                // ?
+  bytes f3 = 3;                                                                // ?
+  bytes f4 = 4;                                                                // ?
+  bytes f5 = 5;                                                                // ?
+  int32 f6 = 6;                                                                // ?
+}
+
+message NRAxrDeviceStateRebootDeviceRequest {
+}
+
+message NRAxrDeviceStateRebootDeviceResponse {
+}
+
+message NRAxrDeviceStateSoftwareInfoValue {
+  bytes f1 = 1;                                                                // ?
+}
+
+message NRAxrDeviceStateThermalStatusValue {
+  int32 f1 = 1;                                                                // ?
+}
+
+message NRAxrDeviceStateValue {
+  oneof payload {
+    NRAxrDeviceStateDeviceValue device_state_device_value = 1;                 // H type name
+    NRAxrDeviceStateBatteryChargeValue device_state_battery_charge_value = 2;  // H type name
+    NRAxrDeviceStateProductInfoValue device_state_product_info_value = 3;      // H type name
+    NRAxrDeviceStateDisplayBrightnessValue device_state_display_brightness_value = 4; // H type name
+    NRAxrDeviceStateAudioVolumeValue device_state_audio_volume_value = 5;      // H type name
+    NRAxrDeviceStateAudioMuteValue device_state_audio_mute_value = 6;          // H type name
+    NRAxrDeviceStateDeviceWearStateValue device_state_device_wear_state_value = 7; // H type name
+    NRAxrDeviceStateSoftwareInfoValue device_state_software_info_value = 8;    // H type name
+    NRAxrDeviceStateAutoBrightnessModeValue device_state_auto_brightness_mode_value = 9; // H type name
+    NRAxrDeviceStateDisplayDimmingValue device_state_display_dimming_value = 10; // H type name
+    NRAxrDeviceStateDisplayPowerModeValue device_state_display_power_mode_value = 11; // H type name
+    NRAxrDeviceStatePrivacyLedValue device_state_privacy_led_value = 12;       // H type name
+    NRAxrDeviceStateDevicePowerStatusValue device_state_device_power_status_value = 13; // H type name
+    NRAxrDeviceStateLsrTransportValue device_state_lsr_transport_value = 14;   // H type name
+    NRAxrDeviceStateThermalStatusValue device_state_thermal_status_value = 15; // H type name
+  }
+}
+
+message NRAxrDisplayDetailedDimmingLevel {
+  int32 left = 1;                                                              // H
+  int32 right = 2;                                                             // H
+}
+
+message NRAxrDisplayDimmingLevel {
+  int32 f1 = 1;                                                                // ?
+  float f2 = 2;                                                                // ?
+  int32 f3 = 3;                                                                // ?
+  int32 f4 = 4;                                                                // ?
+}
+
+message NRAxrDisplayDimmingSupport {
+  int32 f1 = 1;                                                                // ?
+  repeated int32 f2 = 2;                                                       // ?
+  repeated NRAxrDisplayDimmingLevel f3 = 3;                                    // ?
+}
+
+message NRAxrDisplayDisplayAngularOffset {
+  float f1 = 1;                                                                // ?
+  float f2 = 2;                                                                // ?
+}
+
+message NRAxrDisplayDisplayPortAltModeTransport {
+  bytes f1 = 1;                                                                // ?
+  bool f2 = 2;                                                                 // ?
+}
+
+message NRAxrDisplayDisplayProfile {
+  int32 f1 = 1;                                                                // ?
+  int32 f2 = 2;                                                                // ?
+  int32 f3 = 3;                                                                // ?
+  int32 f4 = 4;                                                                // ?
+  float f5 = 5;                                                                // ?
+  float f6 = 6;                                                                // ?
+  int32 f8 = 8;                                                                // ?
+  int32 f9 = 9;                                                                // ?
+  optional NRAxrDisplayDisplayAngularOffset f10 = 10;                          // ?
+  optional NRAxrDisplayDisplayAngularOffset f11 = 11;                          // ?
+  optional NRAxrDisplayDistortionMesh f12 = 12;                                // ?
+  optional NRAxrDisplayDistortionMesh f13 = 13;                                // ?
+  repeated int32 f14 = 14;                                                     // ?
+  int32 f15 = 15;                                                              // ?
+  int32 f16 = 16;                                                              // ?
+  optional NRAxrDisplayDisplayPortAltModeTransport f17 = 17;                   // ?
+  repeated int32 f18 = 18;                                                     // ?
+  repeated int32 f19 = 19;                                                     // ?
+}
+
+message NRAxrDisplayDistortionMesh {
+  int32 f1 = 1;                                                                // ?
+  optional NRAxrBlobBlobInfo mesh = 2;                                         // L a blob
+}
+
+message NRAxrDisplayGetCapabilitiesRequest {
+}
+
+message NRAxrDisplayGetCapabilitiesResponse {
+  repeated NRAxrDisplayDisplayProfile profiles = 1;                            // L
+  bool f3 = 3;                                                                 // ?
+  bool f4 = 4;                                                                 // ?
+  optional NRAxrDisplayDimmingSupport dimming = 5;                             // M log "support({}), dimming({})"
+}
+
+message NRAxrDisplaySetAutoBrightnessModeRequest {
+  bool is_enabled = 1;                                                         // H
+}
+
+message NRAxrDisplaySetAutoBrightnessModeResponse {
+}
+
+message NRAxrDisplaySetBrightnessRequest {
+  uint32 brightness = 1;                                                       // H
+}
+
+message NRAxrDisplaySetBrightnessResponse {
+}
+
+message NRAxrDisplaySetDetailedDimmingLevelRequest {
+  optional NRAxrDisplayDetailedDimmingLevel f1 = 1;                            // ?
+}
+
+message NRAxrDisplaySetDetailedDimmingLevelResponse {
+}
+
+message NRAxrDisplaySetDimmingLevelRequest {
+  int32 level = 1;                                                             // H
+}
+
+message NRAxrDisplaySetDimmingLevelResponse {
+}
+
+message NRAxrDisplaySetPowerModeRequest {
+  int32 power_mode = 1;                                                        // H
+}
+
+message NRAxrDisplaySetPowerModeResponse {
+}
+
+message NRAxrEnvelopeProtocolVersionRequest {
+  int32 command = 1;                                                           // H handler log order
+  int32 desired_version = 2;                                                   // H
+  repeated bytes host_software_fingerprints = 3;                               // H
+}
+
+message NRAxrEnvelopeProtocolVersionResponse {
+  repeated int32 supported_versions = 1;                                       // L
+  int32 version = 2;                                                           // L
+}
+
+message NRAxrEnvelopeRequestToFrames {
+  int64 request_id = 1;                                                        // H log "type:{}, request_id:{}"
+  oneof payload {
+    NRAxrEnvelopeProtocolVersionRequest envelope_protocol_version_request = 2; // H type name
+    NRAxrMonitorPingRequest monitor_ping_request = 3;                          // H type name
+    NRAxrSettingsSetSystemTimeRequest settings_set_system_time_request = 4;    // H type name
+    NRAxrDeviceStateGetCapabilitiesRequest device_state_get_capabilities_request = 5; // H type name
+    NRAxrDeviceStateObserveStateRequest device_state_observe_state_request = 6; // H type name
+    NRAxrDisplayGetCapabilitiesRequest display_get_capabilities_request = 7;   // H type name
+    NRAxrDisplaySetBrightnessRequest display_set_brightness_request = 8;       // H type name
+    NRAxrDisplaySetAutoBrightnessModeRequest display_set_auto_brightness_mode_request = 9; // H type name
+    NRAxrTimePrecisionTimeProtocolMessage time_precision_time_protocol_message = 10; // H type name
+    NRAxrLoggingGetCapabilitiesRequest logging_get_capabilities_request = 11;  // H type name
+    NRAxrLoggingWatchLogsRequest logging_watch_logs_request = 12;              // H type name
+    NRAxrCompositionGetCapabilitiesRequest composition_get_capabilities_request = 13; // H type name
+    NRAxrSensorGetCapabilitiesRequest sensor_get_capabilities_request = 14;    // H type name
+    NRAxrSensorReceiveSensorStreamRequest sensor_receive_sensor_stream_request = 15; // H type name
+    NRAxrBlobReceiveBlobRequest blob_receive_blob_request = 16;                // H type name
+    NRAxrAudioGetCapabilitiesRequest audio_get_capabilities_request = 17;      // H type name
+    NRAxrCameraGetCapabilitiesRequest camera_get_capabilities_request = 18;    // H type name
+    NRAxrInputOpenStreamRequest input_open_stream_request = 19;                // H type name
+    NRAxrInputCloseStreamRequest input_close_stream_request = 20;              // H type name
+    NRAxrAudioSetAudioConfigRequest audio_set_audio_config_request = 21;       // H type name
+    NRAxrCalibrationGetCalibrationRequest calibration_get_calibration_request = 22; // H type name
+    NRAxrFirmwareGetFileChecksumRequest firmware_get_file_checksum_request = 23; // H type name
+    NRAxrFirmwareStartSessionRequest firmware_start_session_request = 24;      // H type name
+    NRAxrFirmwareWriteDataRequest firmware_write_data_request = 25;            // H type name
+    NRAxrFirmwareEndSessionRequest firmware_end_session_request = 26;          // H type name
+    NRAxrDisplaySetPowerModeRequest display_set_power_mode_request = 27;       // H type name
+    NRAxrDisplaySetDimmingLevelRequest display_set_dimming_level_request = 28; // H type name
+    NRAxrLoggingGetStatusReportRequest logging_get_status_report_request = 29; // H type name
+    NRAxrDeviceStateRebootDeviceRequest device_state_reboot_device_request = 30; // H type name
+    NRAxrLoggingGetLogFilesRequest logging_get_log_files_request = 31;         // H type name
+    NRAxrBlobStreamBlobRequest blob_stream_blob_request = 32;                  // H type name
+    NRAxrCompositionGetHeadsetConfigRequest composition_get_headset_config_request = 33; // H type name
+    NRAxrCrashReportWatchCrashReportsRequest crash_report_watch_crash_reports_request = 34; // H type name
+    NRAxrSettingsSetPrivacyLedRequest settings_set_privacy_led_request = 35;   // H type name
+    NRAxrSettingsSetDevicePowerStatusRequest settings_set_device_power_status_request = 36; // H type name
+    NRAxrDisplaySetDetailedDimmingLevelRequest display_set_detailed_dimming_level_request = 37; // H type name
+    NRAxrCompositionSetLsrTransportRequest composition_set_lsr_transport_request = 38; // H type name
+    NRAxrSettingsSetPrivacyLedModeRequest settings_set_privacy_led_mode_request = 39; // H type name
+  }
+}
+
+message NRAxrEnvelopeResponseFromFrames {
+  int64 request_id = 1;                                                        // M echoes the request
+  int32 status = 2;                                                            // L int32 result code
+  bytes error_message = 3;                                                     // L
+  oneof payload {
+    NRAxrEnvelopeProtocolVersionResponse envelope_protocol_version_response = 4; // H type name
+    NRAxrMonitorPingResponse monitor_ping_response = 5;                        // H type name
+    NRAxrSettingsSetSystemTimeResponse settings_set_system_time_response = 6;  // H type name
+    NRAxrDeviceStateGetCapabilitiesResponse device_state_get_capabilities_response = 7; // H type name
+    NRAxrDeviceStateObserveStateResponse device_state_observe_state_response = 8; // H type name
+    NRAxrDisplayGetCapabilitiesResponse display_get_capabilities_response = 9; // H type name
+    NRAxrDisplaySetBrightnessResponse display_set_brightness_response = 10;    // H type name
+    NRAxrDisplaySetAutoBrightnessModeResponse display_set_auto_brightness_mode_response = 11; // H type name
+    NRAxrTimePrecisionTimeProtocolMessage time_precision_time_protocol_message = 12; // H type name
+    NRAxrLoggingGetCapabilitiesResponse logging_get_capabilities_response = 13; // H type name
+    NRAxrLoggingWatchLogsResponse logging_watch_logs_response = 14;            // H type name
+    NRAxrCompositionGetCapabilitiesResponse composition_get_capabilities_response = 15; // H type name
+    NRAxrSensorGetCapabilitiesResponse sensor_get_capabilities_response = 16;  // H type name
+    NRAxrSensorReceiveSensorStreamResponse sensor_receive_sensor_stream_response = 17; // H type name
+    NRAxrBlobReceiveBlobResponse blob_receive_blob_response = 18;              // H type name
+    NRAxrAudioGetCapabilitiesResponse audio_get_capabilities_response = 19;    // H type name
+    NRAxrCameraGetCapabilitiesResponse camera_get_capabilities_response = 20;  // H type name
+    NRAxrInputOpenStreamResponse input_open_stream_response = 21;              // H type name
+    NRAxrInputCloseStreamResponse input_close_stream_response = 22;            // H type name
+    NRAxrAudioSetAudioConfigResponse audio_set_audio_config_response = 23;     // H type name
+    NRAxrCalibrationGetCalibrationResponse calibration_get_calibration_response = 24; // H type name
+    NRAxrFirmwareGetFileChecksumResponse firmware_get_file_checksum_response = 25; // H type name
+    NRAxrFirmwareStartSessionResponse firmware_start_session_response = 26;    // H type name
+    NRAxrFirmwareWriteDataResponse firmware_write_data_response = 27;          // H type name
+    NRAxrFirmwareEndSessionResponse firmware_end_session_response = 28;        // H type name
+    NRAxrDisplaySetPowerModeResponse display_set_power_mode_response = 29;     // H type name
+    NRAxrDisplaySetDimmingLevelResponse display_set_dimming_level_response = 30; // H type name
+    NRAxrLoggingGetStatusReportResponse logging_get_status_report_response = 31; // H type name
+    NRAxrDeviceStateRebootDeviceResponse device_state_reboot_device_response = 32; // H type name
+    NRAxrLoggingGetLogFilesResponse logging_get_log_files_response = 33;       // H type name
+    NRAxrBlobStreamBlobResponse blob_stream_blob_response = 34;                // H type name
+    NRAxrCompositionGetHeadsetConfigResponse composition_get_headset_config_response = 35; // H type name
+    NRAxrCrashReportWatchCrashReportsResponse crash_report_watch_crash_reports_response = 36; // H type name
+    NRAxrSettingsSetPrivacyLedResponse settings_set_privacy_led_response = 37; // H type name
+    NRAxrSettingsSetDevicePowerStatusResponse settings_set_device_power_status_response = 38; // H type name
+    NRAxrDisplaySetDetailedDimmingLevelResponse display_set_detailed_dimming_level_response = 39; // H type name
+    NRAxrCompositionSetLsrTransportResponse composition_set_lsr_transport_response = 40; // H type name
+    NRAxrSettingsSetPrivacyLedModeResponse settings_set_privacy_led_mode_response = 41; // H type name
+  }
+}
+
+message NRAxrFirmwareEndSessionRequest {
+  bool commit_file = 1;                                                        // M NEVER SEND
+}
+
+message NRAxrFirmwareEndSessionResponse {
+  int32 f1 = 1;                                                                // ?
+}
+
+message NRAxrFirmwareGetFileChecksumRequest {
+}
+
+message NRAxrFirmwareGetFileChecksumResponse {
+  int32 f1 = 1;                                                                // ?
+  bytes f2 = 2;                                                                // ?
+}
+
+message NRAxrFirmwareStartSessionRequest {
+  uint64 file_size = 1;                                                        // M NEVER SEND
+  bytes f2 = 2;                                                                // ?
+}
+
+message NRAxrFirmwareStartSessionResponse {
+  int32 f1 = 1;                                                                // ?
+  uint64 f2 = 2;                                                               // ?
+  int32 f3 = 3;                                                                // ?
+}
+
+message NRAxrFirmwareWriteDataRequest {
+  uint64 f1 = 1;                                                               // ?
+  bytes f2 = 2;                                                                // ?
+  bytes f3 = 3;                                                                // ?
+}
+
+message NRAxrFirmwareWriteDataResponse {
+  int32 f1 = 1;                                                                // ?
+}
+
+message NRAxrInputCloseStreamRequest {
+}
+
+message NRAxrInputCloseStreamResponse {
+}
+
+message NRAxrInputKeyEvent {
+  int32 key_type = 1;                                                          // M log "key_type, key_state, timestamp_ns"
+  int32 key_state = 2;                                                         // M
+  int64 timestamp_ns = 3;                                                      // M
+}
+
+message NRAxrInputOpenStreamRequest {
+}
+
+message NRAxrInputOpenStreamResponse {
+  repeated NRAxrInputKeyEvent f1 = 1;                                          // ?
+}
+
+message NRAxrLoggingGetCapabilitiesRequest {
+}
+
+message NRAxrLoggingGetCapabilitiesResponse {
+  repeated int32 f1 = 1;                                                       // ?
+}
+
+message NRAxrLoggingGetLogFilesRequest {
+}
+
+message NRAxrLoggingGetLogFilesResponse {
+  repeated NRAxrBlobBlobInfo f1 = 1;                                           // ?
+}
+
+message NRAxrLoggingGetStatusReportRequest {
+}
+
+message NRAxrLoggingGetStatusReportResponse {
+  repeated NRAxrLoggingStatusReport f1 = 1;                                    // ?
+}
+
+message NRAxrLoggingLogEntry {
+  bytes f1 = 1;                                                                // ?
+  int64 f2 = 2;                                                                // ?
+  int32 f3 = 3;                                                                // ?
+  bytes f4 = 4;                                                                // ?
+}
+
+message NRAxrLoggingStatusReport {
+  bytes f1 = 1;                                                                // ?
+  bytes f2 = 2;                                                                // ?
+}
+
+message NRAxrLoggingWatchLogsRequest {
+  int32 log_severity = 1;                                                      // M
+  int64 f2 = 2;                                                                // ?
+}
+
+message NRAxrLoggingWatchLogsResponse {
+  optional NRAxrLoggingLogEntry f1 = 1;                                        // ?
+}
+
+message NRAxrMonitorPingRequest {
+  int64 request_timestamp_ns = 1;                                              // H
+  bytes sample_payload = 2;                                                    // H
+}
+
+message NRAxrMonitorPingRequestData {
+  int64 f1 = 1;                                                                // ?
+  bytes f2 = 2;                                                                // ?
+}
+
+message NRAxrMonitorPingResponse {
+  optional NRAxrMonitorPingRequestData f1 = 1;                                 // ?
+  int64 f2 = 2;                                                                // ?
+  int64 f3 = 3;                                                                // ?
+}
+
+message NRAxrSensorGetCapabilitiesRequest {
+}
+
+message NRAxrSensorGetCapabilitiesResponse {
+  repeated NRAxrSensorSensorCapability f1 = 1;                                 // ?
+}
+
+message NRAxrSensorReceiveSensorStreamRequest {
+  map<int32, NRAxrSensorSensorStreamRequestParameters> sensors = 1;            // M map<int32 sensor id, parameters>; log "sensors_size"
+}
+
+message NRAxrSensorReceiveSensorStreamResponse {
+  repeated NRAxrSensorSensorSample f1 = 1;                                     // ?
+}
+
+message NRAxrSensorSensorCapability {
+  int32 id = 1;                                                                // H log "id, type, name, vendor"
+  int32 type = 2;                                                              // H
+  bytes name = 3;                                                              // H
+  bytes vendor = 4;                                                            // H
+  float f5 = 5;                                                                // ?
+  float f6 = 6;                                                                // ?
+  int32 f7 = 7;                                                                // ?
+  int32 f8 = 8;                                                                // ?
+  bool f10 = 10;                                                               // ?
+}
+
+message NRAxrSensorSensorSample {
+  int32 f1 = 1;                                                                // ?
+  int64 timestamp_ns = 2;                                                      // L
+  int32 f3 = 3;                                                                // ?
+  repeated float values = 4;                                                   // L
+  int32 f5 = 5;                                                                // ?
+}
+
+message NRAxrSensorSensorStreamRequestParameters {
+  int32 f1 = 1;                                                                // ?
+  int32 f2 = 2;                                                                // ?
+  repeated int32 f3 = 3;                                                       // ?
+}
+
+message NRAxrSensorSensorStreamRequestParametersMapEntry {
+  int32 f1 = 1;                                                                // ?
+  optional NRAxrSensorSensorStreamRequestParameters f2 = 2;                    // ?
+}
+
+message NRAxrSettingsSetDevicePowerStatusRequest {
+  int32 power_status = 1;                                                      // H
+}
+
+message NRAxrSettingsSetDevicePowerStatusResponse {
+}
+
+message NRAxrSettingsSetPrivacyLedModeRequest {
+  int32 mode = 1;                                                              // H
+}
+
+message NRAxrSettingsSetPrivacyLedModeResponse {
+}
+
+message NRAxrSettingsSetPrivacyLedRequest {
+  bool enable = 1;                                                             // H
+}
+
+message NRAxrSettingsSetPrivacyLedResponse {
+}
+
+message NRAxrSettingsSetSystemTimeRequest {
+  optional NRAxrSettingsSystemTime f1 = 1;                                     // ?
+}
+
+message NRAxrSettingsSetSystemTimeResponse {
+}
+
+message NRAxrSettingsSystemTime {
+  int64 timestamp_ms = 1;                                                      // H
+  bytes time_zone = 2;                                                         // H
+}
+
+message NRAxrTimeDelayRequest {
+  int64 f1 = 1;                                                                // ?
+  int64 f2 = 2;                                                                // ?
+  int64 f3 = 3;                                                                // ?
+  int64 f4 = 4;                                                                // ?
+}
+
+message NRAxrTimeDelayResponse {
+}
+
+message NRAxrTimePrecisionTimeProtocolMessage {
+  oneof payload {
+    NRAxrTimeSyncRequest time_sync_request = 1;                                // H type name
+    NRAxrTimeSyncResponse time_sync_response = 2;                              // H type name
+    NRAxrTimeDelayRequest time_delay_request = 3;                              // H type name
+    NRAxrTimeDelayResponse time_delay_response = 4;                            // H type name
+    NRAxrTimeRawRequest time_raw_request = 5;                                  // H type name
+    NRAxrTimeRawResponse time_raw_response = 6;                                // H type name
+    NRAxrTimeSyncIntervalRequest time_sync_interval_request = 7;               // H type name
+    NRAxrTimeSyncIntervalResponse time_sync_interval_response = 8;             // H type name
+  }
+}
+
+message NRAxrTimeRawRequest {
+  int64 f1 = 1;                                                                // ?
+  int64 f2 = 2;                                                                // ?
+  int64 f3 = 3;                                                                // ?
+  int64 f4 = 4;                                                                // ?
+  int32 f5 = 5;                                                                // ?
+}
+
+message NRAxrTimeRawResponse {
+  int64 f1 = 1;                                                                // ?
+  int64 f2 = 2;                                                                // ?
+  int64 f3 = 3;                                                                // ?
+  int64 f4 = 4;                                                                // ?
+  int32 f5 = 5;                                                                // ?
+}
+
+message NRAxrTimeSyncIntervalRequest {
+  int64 f1 = 1;                                                                // ?
+}
+
+message NRAxrTimeSyncIntervalResponse {
+  int64 f1 = 1;                                                                // ?
+}
+
+message NRAxrTimeSyncRequest {
+}
+
+message NRAxrTimeSyncResponse {
+  int64 f1 = 1;                                                                // ?
+  int64 f2 = 2;                                                                // ?
+}
+
+// ---- Frame metadata (52999 render protocol / in-picture record; not the gRPC envelope) ----
+
+message BufferMetaData {
+  int32 f1 = 1;                                                                // ?
+  optional MTransform f2 = 2;                                                  // ?
+  optional MFov4f f3 = 3;                                                      // ?
+  optional MVector3f f4 = 4;                                                   // ?
+  optional MVector3f f5 = 5;                                                   // ?
+}
+
+message DpVsyncInfo {
+  uint64 f3 = 3;                                                               // ?
+  uint64 f4 = 4;                                                               // ?
+}
+
+message FrameEmbeddedInfo {
+  int32 f3 = 3;                                                                // ?
+  uint64 f4 = 4;                                                               // ?
+  uint64 f5 = 5;                                                               // ?
+  int32 f6 = 6;                                                                // ?
+  uint64 f7 = 7;                                                               // ?
+  repeated BufferMetaData f8 = 8;                                              // ?
+  uint64 f9 = 9;                                                               // ?
+  uint64 f10 = 10;                                                             // ?
+  uint64 f11 = 11;                                                             // ?
+  uint64 f12 = 12;                                                             // ?
+  uint64 f13 = 13;                                                             // ?
+}
+
+message FrameEmbeddedInfoSimple {
+  uint64 f3 = 3;                                                               // ?
+  uint64 f4 = 4;                                                               // ?
+}
+
+message FrameMetaInfo {
+  uint64 f3 = 3;                                                               // ?
+  int32 f4 = 4;                                                                // ?
+  uint64 f5 = 5;                                                               // ?
+  uint64 f6 = 6;                                                               // ?
+  int32 f7 = 7;                                                                // ?
+  uint64 f8 = 8;                                                               // ?
+  uint64 f9 = 9;                                                               // ?
+  uint64 f10 = 10;                                                             // ?
+  repeated BufferMetaData f11 = 11;                                            // ?
+  uint64 f12 = 12;                                                             // ?
+  uint64 f13 = 13;                                                             // ?
+}
+
+message MFov4f {
+  float f1 = 1;                                                                // ?
+  float f2 = 2;                                                                // ?
+  float f3 = 3;                                                                // ?
+  float f4 = 4;                                                                // ?
+}
+
+message MQuatf {
+  float f1 = 1;                                                                // ?
+  float f2 = 2;                                                                // ?
+  float f3 = 3;                                                                // ?
+  float f4 = 4;                                                                // ?
+}
+
+message MTransform {
+  optional MVector3f f1 = 1;                                                   // ?
+  optional MQuatf f2 = 2;                                                      // ?
+}
+
+message MVector3f {
+  float f1 = 1;                                                                // ?
+  float f2 = 2;                                                                // ?
+  float f3 = 3;                                                                // ?
+}
+

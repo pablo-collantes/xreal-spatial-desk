@@ -1,0 +1,9 @@
+# Build output
+/tools/**/build/
+__pycache__/
+
+# Third-party trees built against (OpenVINS, FAH): cloned into external/
+/external/
+
+# Local notes
+NOTES.md

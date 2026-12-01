@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "pablo.xreal",
+  "name": "XREAL One",
+  "version": "1.0.0",
+  "author": "pablo-collantes",
+  "license": "MIT",
+  "description": "The XREAL One or 1S glasses on USB-C: brightness, lens tint, screen mode and shape, size, distance, stabilizer and recenter, without the buttons on the glasses.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "XREAL One",
+    "description": "One bar icon and a panel with the glasses' controls. Reads the glasses only while the panel is open.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 2
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh while open (seconds)",
+        "min": 2,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 2
+      }
+    ]
+  }
+}
