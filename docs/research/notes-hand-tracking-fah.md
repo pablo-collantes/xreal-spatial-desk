@@ -9,7 +9,7 @@ frames have not been run through it yet.
 - **UNVERIFIED**: claimed by one source and not checked here.
 - **INFERRED**: my reasoning from the evidence.
 
-Prototype: `tools/linux/hands/` (`export_onnx.py`, `hands.py`, `mediapipe_bench.py`). Weights: `~/models/fah/`.
+Prototype: `tools/linux/hands/` (`export_onnx.py`, `hands.py`, `mediapipe_bench.py`); the phone and tablet bench (§7) is not in this repository. Weights: `~/models/fah/`.
 FAH clone: `external/FAH` at `4c0902aab99edc3d2d20f0faa95b255783dd3913` (2026-11-29).
 
 ---
@@ -35,6 +35,9 @@ FAH clone: `external/FAH` at `4c0902aab99edc3d2d20f0faa95b255783dd3913` (2026-11
 - **Licence:** FAH's weights (and our ONNX exports) are **research / non-commercial only**. Fine for this desk; for
   anything shipped, MediaPipe Hands (Apache-2.0, 8 ms per frame on the CPU here, but weaker with occlusion) is the
   fallback.
+- **Phones (§7, measured 2026-12-01):** on the Galaxy Z Fold 6's NPU, FAH-S takes **11.9 ms a hand** (a rewritten
+  fp16 export, every node on the NPU) and MediaPipe's two networks ~1.8 ms. On the Tab S10+ (MediaTek), FAH-S has no
+  working NPU route yet (362 ms on the CPU); MediaPipe's landmarks run on its NPU in 3 ms.
 - **Recommendation:** build the desk's hand input on FAH-S via the MIGraphX EP at 30 fps tracked (WebGPU if the
   `migraphx` package is not installed), on the Eye's colour stream decoded with VAAPI, with the real intrinsics;
   keep the glasses' Gesture Control off. Next: run it on real Eye frames (§6).
@@ -421,3 +424,118 @@ notes-eye-camera-and-pose.md), FAH-S on MIGraphX, tracked, two hands:
 - **Licence check before anything leaves the machine:** the FAH weights are research / non-commercial only. If the
   desk is ever published with hand tracking, ship MediaPipe (Apache-2.0) or an RTMPose-hand model as the default and
   FAH as an optional download.
+
+---
+
+## 7. On the phone and the tablet (2026-12-01)
+
+Tool: a standalone Android app (not the desk, and not in this repository), plus `prep.py` (real inputs, the PC's fp32 CPU
+outputs as the reference, and the NPU version of FAH-S) and `run.sh <adb serial> qnn|std` (installs on that one
+device, pushes the models, runs as a foreground service with no screen, pulls `build/results-<model>-<date>.txt`).
+Inputs: two hand crops from FAH's ego demo (frame 300). Every number is per call, median / p95, screen off, on battery,
+thermal status 0 from start to end on both devices.
+
+### CONFIRMED: Galaxy Z Fold 6 (SM-F956N, Snapdragon 8 Gen 3, Hexagon V75 NPU, Android 16)
+
+ONNX Runtime 1.29 with the QNN EP (`onnxruntime-android-qnn`, HTP backend, fp16, burst):
+
+| Model | Where it ran | ms | Against the PC |
+|---|---|---|---|
+| **FAH-S, 1 hand, NPU version** | NPU, every node | **11.9 / 12.2** | joints 1.2 px in the 320 px crop, 3D 0.5 mm, depth 5 mm at 2 m; no NaN |
+| FAH-S, 2 hands in one batch, NPU version | NPU, every node | 37.5 / 38.1 | same |
+| FAH-S, 1 / 2 hands, the export as it was | NPU + 2 Einsums on the CPU (3 pieces) | 16.8 / 21.7, 44.9 / 48.2 | same |
+| FAH-S, 1 / 2 hands | CPU (fp32) | 305, 611 | exact |
+| MediaPipe palm detector (Qualcomm AI Hub's ONNX, Apache-2.0) | NPU, every node | **0.87 / 1.09** | boxes 0.2 px of 256 |
+| MediaPipe hand landmarks (same) | NPU, every node | **0.93 / 0.97** | 0.1 px of 256 |
+| The same two | CPU | 35.1, 21.1 | exact |
+| MediaPipe Tasks `HandLandmarker` 1.2.3, whole pipeline, VIDEO mode, 1280-wide frames | GPU / CPU | 29.0 / 41.7, 46.9 / 67.2 | 1.72 / 0.78 hands per frame |
+
+- **The NPU version of FAH-S** (`prep.py`'s `npu_model()` writes `~/models/fah/onnx/fah-s-pose-j21-mm-fp16.onnx`,
+  57 MB): the keypoint head's two Einsums as Reshape + MatMul (QNN: "unsupported equation: bnhw,bchw->bnc"); the 27
+  exact GELUs (Div by sqrt 2, Erf, Add, Mul, Mul) as one ONNX `Gelu` each (opset 20); fp16 weights, fp32 inputs and
+  outputs. QNN has no Erf and fuses the GELU chain only while its constants are fp32: the fp16 file without the
+  `Gelu` rewrite put all 27 Erfs on the CPU (20 pieces, 106 ms a hand). Before fp16 the rewrite changes nothing
+  (max |diff| 0 on the CPU).
+- **Two hands: run the one-hand graph twice** (2 x 11.9 = ~24 ms, computed, not timed as a pair). The batch-2 graph
+  costs 3x one hand on this NPU.
+- **First load compiles the graph for the NPU:** 25 s (1 hand), 36 s (2 hands), every new session. ONNX Runtime's EP
+  context cache (`ep.context_enable`) stores the compiled graph for later loads; not tried yet.
+- **fp16 on this NPU gives no NaN**, unlike MIGraphX's fp16 on the PC (§2).
+
+### CONFIRMED: Galaxy Tab S10+ (SM-X820, MediaTek Dimensity 9300+ MT6989, Android 16)
+
+ONNX Runtime 1.32 (`onnxruntime-android`): NNAPI (the way to MediaTek's NPU), XNNPACK, CPU.
+
+| Model | Where it ran | ms | Against the PC |
+|---|---|---|---|
+| FAH-S, 1 / 2 hands | NNAPI | **fails to build**: `AddNnapiSplit count [0] does not evenly divide dimension 2 [3]` | - |
+| FAH-S, 1 / 2 hands | CPU | 362, 731 | exact |
+| FAH-S, 1 / 2 hands | XNNPACK + CPU | 818, 1850 | exact |
+| FAH-S NPU version (fp16) | anything here | 364-1369 | **NaN**: it is for Qualcomm's NPU only |
+| MediaPipe palm detector | NNAPI + CPU fallback | 10.8 / 12.1 | boxes 0.2 px |
+| **MediaPipe hand landmarks** | NNAPI, every node | **2.96 / 3.49** | 0.1 px |
+| The same two | CPU | 26.9, 26.9 | exact |
+| MediaPipe Tasks, whole pipeline (as above) | CPU / GPU | 29.8 / 40.9, 45.2 / 64.4 | 0.78 / 1.72 hands per frame |
+
+### What it means (INFERRED)
+
+- **Fold 6, FAH-S:** with a palm detector only every ~10th frame (MediaPipe's on the NPU, 0.9 ms), one hand costs
+  ~12 ms a frame (60 fps fits) and two ~24 ms (30 fps fits, ~40 at most). Plus the crop, the HEVC decode
+  (MediaCodec) and whatever else uses the NPU, none of it measured.
+- **MediaPipe's two networks** cost ~2 ms a hand on the Fold's NPU and ~3 ms (landmarks) on the tablet's: 60 fps with
+  two hands on both, as the light mode and the public default (licence, §6).
+- **Run MediaPipe's networks directly, not the Tasks library:** the library on the GPU is 29-45 ms a frame against
+  ~2-3 ms for its networks on the NPU; the difference is its image conversion and graph, not the networks. That
+  means writing its pre and post-processing (anchors, the rotated hand crop) ourselves. The CPU delegate's lower hand
+  count (0.78 against 1.72 per frame, the same on both devices) is not investigated.
+- **FAH-S on the tablet needs another route to its NPU or GPU:** ONNX Runtime's NNAPI EP fails on a Split, and NNAPI
+  is deprecated since Android 15 (its MediaTek driver still ran MediaPipe's landmarks fully). Options: rewrite the
+  Splits as Slices and see how much of the ViT NNAPI then takes (LayerNorm and GELU may still fall back); or convert
+  FAH-S to LiteRT and use its GPU delegate or MediaTek's NPU accelerator. Not tried.
+
+## 8. The hand mouse on the PC (`tools/linux/hands/handmouse.py`, 2026-12-02)
+
+FAH-S on the PC's iGPU (MIGraphX, ~11 ms a hand) finds the hand in the XREAL Eye's colour video, and a virtual
+mouse (uinput) moves and clicks: it works wherever a mouse does, the desk's arrange mode included.
+`tools/linux/hands/handmouse.sh` starts it; `--dry-run` tracks without touching the mouse. On the NPU it takes 90 ms
+a hand (§6), too slow to use.
+
+### What it recognises (one hand, the right by default; `--hand left`)
+
+| Gesture | Does |
+|---|---|
+| Move the hand | moves the cursor, by where the palm is seen from the eyes in the room; turning the head doesn't move it (xdesk's head poses) |
+| Thumb and index pinch | left button: a quick pinch clicks, a held pinch drags once the hand has moved 1° |
+| Thumb and middle pinch | right button |
+| Index and middle up together, ring and pinky curled | scroll: move the hand up and down |
+| Drop the hand out of view and raise it | lifts the mouse: the cursor stays where it was |
+| A hand lower than 35° below the eyes' horizon (on the keyboard) | nothing |
+
+A click lands where the hand pointed before the pinch: the last 100 ms of motion is taken back at the press.
+
+### Drawn in the glasses (CONFIRMED offscreen, not yet in the glasses)
+
+With the lenses dimmed the real hand is hard to see, and nothing said what the tracker made of it. Now
+handmouse.py sends each frame's hand to xdesk (UDP 47996, `desk/handview.h` says the datagram) and xdesk draws:
+
+- **the 21 joints over the real hand**, each along its ray through the camera picture at FAH's depth for it, moved
+  from the camera to the eyes (the factory calibration: the camera is 29 mm ahead of the eyes and 7 mm above) and
+  turned into xdesk's world by the head's pose at the frame's capture time. Coloured by the gesture: light blue
+  pointing, green left button, orange right button, violet scroll, grey too low. A dark line under each bone keeps
+  it visible over a bright window. A hand more than 250 ms old isn't drawn.
+- **the thumb's lines to the index and middle fingertips**, which light up as a pinch nears (from 1.75x the release
+  threshold) and turn solid with a dot when pressed.
+- **the gesture's name** beside the wrist: Pointing, "Pressed: let go to click, move to drag", Dragging, Right click,
+  Scrolling, "Hand low: ignored"; "Click" for a moment after a quick pinch.
+- **the same at the bottom left, wherever the hand is**: the camera sees far more than the picture (about 44° wide), so the hand
+  is often below it. It also says "outside the picture", "No hand seen", or that the desk's head poses are missing.
+  For the first 12 s, the gestures are listed over it.
+
+`--show-port 0` stops sending. The offscreen test (an app.c-including harness fed made-up hands) checked every
+state, the click, a stale hand disappearing, and the hand mouse's "off". The Python side was checked against a known
+hand: the joints come back exactly, through the real calibration.
+
+**Not checked yet:** how well the drawn hand lines up with the real one in the glasses. The depth is FAH's
+estimate, and only the eyes' midpoint is used (the picture is the same for both eyes), so a near hand will look
+doubled against its drawing when the eyes focus on it.
+

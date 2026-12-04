@@ -64,7 +64,7 @@ def fov_K(hfov_deg, h, w):
     return np.array([[f, 0, w / 2.0], [0, f, h / 2.0], [0, 0, 1]], np.float32)
 
 
-def providers(ep, cache_dir=None):
+def providers(ep, cache_dir=None, key="model"):
     ep = ep.lower()
     if ep == "cpu":
         return ["CPUExecutionProvider"]
@@ -78,6 +78,10 @@ def providers(ep, cache_dir=None):
         return [("MIGraphXExecutionProvider", o), "CPUExecutionProvider"]
     if ep == "webgpu":
         return [("WebGpuExecutionProvider", {}), "CPUExecutionProvider"]
+    if ep == "vitisai":  # the Ryzen AI NPU (run through ryzenai.sh); static shapes only, compiled once per model and cached
+        cache_dir = cache_dir or os.path.expanduser("~/.cache/fah-hands/vitisai")
+        os.makedirs(cache_dir, exist_ok=True)
+        return [("VitisAIExecutionProvider", {"cache_dir": cache_dir, "cache_key": key}), "CPUExecutionProvider"]
     raise ValueError(f"unknown --ep {ep}")
 
 
@@ -97,7 +101,7 @@ def session(path, ep, threads=0, cache_dir=None, batch=0):
     so.add_session_config_entry("session.intra_op.allow_spinning", "0")
     so.log_severity_level = 3
     t = time.perf_counter()
-    s = ort.InferenceSession(path, so, providers=providers(ep, cache_dir))
+    s = ort.InferenceSession(path, so, providers=providers(ep, cache_dir, os.path.splitext(os.path.basename(path))[0]))
     return s, time.perf_counter() - t
 
 
@@ -302,11 +306,16 @@ class HandTracker:
     previous joints."""
 
     def __init__(self, onnx_dir=ONNX_DIR, pose="fah-s-pose-j21.onnx", ep="cpu", det_ep=None, track=False, det_every=10,
-                 min_score=0.3, presence=0.5, max_hands=2, cache_dir=None, fixed_batch=None, **det_kw):
-        cache = cache_dir or os.path.join(os.path.expanduser("~/.cache"), "fah-hands", ep)  # MIGraphX's compiled programs
+                 min_score=0.3, presence=0.5, max_hands=2, cache_dir=None, fixed_batch=None, side=None, **det_kw):
+        """side: True (right) or False (left) keeps only the detector's boxes of that side, when it found any (one
+        hand followed: one crop per frame instead of one per hand)."""
+        cache = cache_dir or os.path.join(os.path.expanduser("~/.cache"), "fah-hands", ep)  # MIGraphX's / the NPU's compiled programs
+        if ep == "vitisai" and pose == "fah-s-pose-j21.onnx":  # the NPU's compiler wants every shape fixed (export_npu.py)
+            pose, fixed_batch = "fah-s-pose-j21-b1.onnx", 1
         self.det = Detector(os.path.join(onnx_dir, "detector.onnx"), det_ep or ep, cache_dir=cache, **det_kw)
         self.pose = Pose(os.path.join(onnx_dir, pose), ep, cache_dir=cache, fixed_batch=fixed_batch)
         self.track, self.det_every, self.min_score, self.presence, self.max_hands = track, det_every, min_score, presence, max_hands
+        self.side = side
         self.reset()
 
     def reset(self):
@@ -331,6 +340,9 @@ class HandTracker:
                     m = max(self.prev, key=lambda h: box_iou(b, h["bbox"]))
                     if box_iou(b, m["bbox"]) > 0.3:
                         is_right[i] = m["is_right"]
+            if self.side is not None and (is_right == self.side).any():
+                k = is_right == self.side
+                boxes, scores, is_right = boxes[k], scores[k], is_right[k]
         else:
             boxes = np.stack([joints_box(h["joints2d"]) for h in self.prev])
             scores = np.array([h["score"] for h in self.prev], np.float32)
