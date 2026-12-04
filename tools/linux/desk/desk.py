@@ -357,6 +357,40 @@ def display_tan(cal):
         return None
 
 
+def lens_grid(cal, glasses_model):
+    """The optics' bend for xdesk's lens pass (lens.c says the format), from the calibration's
+    display_distortion grids: for each node, where in the ideal picture that panel pixel must show,
+    minus the pixel; averaged over the eyes, which see one picture. Written as lens{unit}.txt next to
+    the calibration; its path, or None if [cal] has no grid xdesk reads."""
+    try:
+        d = cal["display_distortion"]
+        eyes = [d["left_display"], d["right_display"]]
+        cols, rows = eyes[0]["num_col"], eyes[0]["num_row"]
+        if any(e["type"] != 1 or e["num_col"] != cols or e["num_row"] != rows or len(e["data"]) != cols * rows * 4 for e in eyes):
+            return None
+        width, height = cal["display"]["resolution"]
+        nodes = [eyes[0]["data"][i * 4:i * 4 + 2] for i in range(cols * rows)]
+        step = nodes[1][0] - nodes[0][0]
+        if any(nodes[r * cols + c] != [c * step, r * step] for r in range(rows) for c in range(cols)) or not step:
+            return None  # not the even grid from the top left that lens.c expects
+        lines = [f"{cols} {rows} {int(step)} {int(width)} {int(height)}"]
+        for i, (u, v) in enumerate(nodes):
+            dx = sum(e["data"][i * 4 + 2] for e in eyes) / len(eyes) - u
+            dy = sum(e["data"][i * 4 + 3] for e in eyes) / len(eyes) - v
+            lines.append(f"{dx:.4f} {dy:.4f}")
+    except (KeyError, TypeError, ValueError, IndexError):
+        return None
+    base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+    path = os.path.join(base, "xreal-desk", f"lens{unit(glasses_model)}.txt")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        f.write("# xdesk's lens grid (desk.py, from the factory calibration's display_distortion): cols rows step width height,\n")
+        f.write("# then each node's ideal - panel position (px, both eyes' mean), row-major from the top left\n")
+        f.write("\n".join(lines) + "\n")
+    os.replace(path + ".tmp", path)
+    return path
+
+
 def gyro_temperatures(cal):
     """The factory's gyro offset at each temperature (gyro_bias_temp_data), for xdesk's --gyro-temp:
     "temp:x,y,z/...", coolest first. None if not in [cal]."""
@@ -537,6 +571,9 @@ def main():
         if rotation:
             own += ["--display-q", ",".join(f"{v:.7f}" for v in rotation)]
             print("displays' pose from the factory calibration")
+        lens = lens_grid(cal, model)
+        if lens:
+            own += ["--lens", lens]
         temperatures = gyro_temperatures(cal)
         if temperatures:
             own += ["--gyro-temp", temperatures]

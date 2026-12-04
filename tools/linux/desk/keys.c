@@ -59,6 +59,9 @@ static const Spec SPECS[K_COUNT] = {
     [K_CALIBRATE] = {"calibrate", 1, 0, KEY(AS, SDLK_C)},
     [K_GRID] = {"grid", 1, 0, KEY(AS, SDLK_G)},
     [K_QUIT] = {"quit", 1, 0, KEY(AS, SDLK_X)},
+    [K_DIMMER] = {"brightness-", 1, 0, KEY(AS, SDLK_MINUS)},
+    [K_BRIGHTER] = {"brightness+", 1, 0, KEY(AS, SDLK_EQUALS)},
+    [K_FILTER] = {"filter", 1, 0, KEY(AS, SDLK_F)},
     [K_6DOF] = {"6dof", 1, 0, KEY(AS, SDLK_6)},
     [K_PREDICT_DOWN] = {"predict-", 1, 0, KEY(AS, SDLK_LEFTBRACKET)},
     [K_PREDICT_UP] = {"predict+", 1, 0, KEY(AS, SDLK_RIGHTBRACKET)},
@@ -67,6 +70,10 @@ static const Spec SPECS[K_COUNT] = {
     [K_CATCH_UP] = {"catch+", 1, 0, KEY(AS, SDLK_APOSTROPHE)},
     [K_PACING] = {"pacing", 1, 0, KEY(AS, SDLK_V)},
     [K_HEADLOCK] = {"headlock", 1, 0, KEY(AS, SDLK_H)},
+    [K_LENS] = {"lens", 1, 0, KEY(AS, SDLK_L)},
+    [K_LENS_DOWN] = {"lens-", 1, 0, KEY(AS, SDLK_COMMA)},
+    [K_LENS_UP] = {"lens+", 1, 0, KEY(AS, SDLK_PERIOD)},
+    [K_PLANE] = {"plane", 1, 0, KEY(AS, SDLK_D)},
 };
 
 static Binding now[K_COUNT];

@@ -13,6 +13,9 @@ void app_host_render(void);
 int app_event(const SDL_Event *e);
 /** Before the frame's wait: commands, Hyprland's news, new pictures. The pictures taken in. */
 int app_prepare(int w, int h);
+/** Draw the next frames [px] past the picture on every side (lens.h's margin; 0 for none): app_draw's
+ * [w] and [h] stay the picture's, the frame is [px] bigger each way. */
+void app_pad(int px);
 /** The frame, with the head at [head_to_world] (row-major); [phase] as xdesk's PHASES, [ready] if tracking. */
 void app_draw(const float *head_to_world, int ready, int phase, int grid, int w, int h);
 /** Where the eyes are in the world (m; x right, y up, z behind), from the middle the items are

@@ -19,8 +19,10 @@
 // Commands, one per line, from any window through the FIFO $XDG_RUNTIME_DIR/xdesk.cmd: recenter,
 // calibrate (the glasses lying still on the desk), pacing, headlock (tracking off: a head-locked
 // test), predict+, predict- (1 ms; the stabilizer's tau while it's on), catch+, catch- (its catch-up,
-// a degree), relearn (the head's axes), grid, 6dof, stab-on, stab-off, quit, and the space's:
+// a degree), relearn (the head's axes), grid, lens, lens+, lens-, plane, 6dof, stab-on, stab-off, quit, and the space's:
 // arrange, add-window, close (the window or virtual monitor the cursor is on, display and all),
+// brightness- and brightness+ (of what the cursor is on), filter (how windows are sampled: trilinear,
+// sharp, sharp+),
 // add-monitor, zoom-reset, toast <text>. Hyprland sends them from the keys the user chose (keys.c:
 // xdesk writes them out, desk.py binds them); in xdesk's own window, which has the keyboard while
 // arranging, the same keys work too, and Ctrl+Q quits, - and = move the late pacing's margin by
@@ -34,7 +36,15 @@
 // each frame carries the pose it was drawn from, xdesk streams every IMU sample's pose to the
 // glasses, and the X1 turns each strip of the frame to the head as it lights up. The picture then
 // spans the displays' own angle (desk.py passes it from the factory calibration), at 60 Hz with
-// vsync pacing; the prediction only moves the picture's edges, and the stabilizer isn't used.
+// vsync pacing; the prediction only moves the picture's edges, and the stabilizer isn't used. The
+// record puts the warp's plane far away, as XREAL's SDK does, so the X1 only turns the picture; the
+// command plane (Alt+Shift+D) switches to the 1.6 m the desk sent before 2026-12-04, to compare.
+//
+// With --lens (desk.py passes the factory grid), every frame can be drawn a margin bigger into a
+// texture and bent the opposite way to the glasses' optics on its way to the window (lens.h): commands
+// lens (on and off; off from the start unless --lens-on 1: never checked in the glasses; the Mac port's
+// fix for the same sway was the warp plane above, with no lens pass of its own), lens+ and lens- (its
+// strength, a quarter at a time: 1 as measured, below 0 the other way round).
 //
 // Build: tools/linux/desk/build.sh. Run through desk.py, which puts the glasses in the right mode.
 #define _GNU_SOURCE
@@ -42,6 +52,7 @@
 #include "app.h"
 #include "glasses.h"
 #include "hostrender.h"
+#include "lens.h"
 #include "mag.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -443,6 +454,16 @@ static int set_down_done;
 static uint64_t centered_at;
 static int centered;
 
+// The head's orientation, out to other programs on this machine: a camera on the glasses (the hand
+// tracker, tools/linux/hands/handmouse.py) sees everything move as the head turns, and takes the
+// turn back out with this. UDP to 127.0.0.1:[pose_out_port] (--pose-out, 0: off), every
+// POSE_OUT_EVERY-th IMU sample: "XDH1" | the sample's time on the glasses' clock, ns u64 | on the
+// host's (monotonic), ns u64 | sensor -> world w x y z, f32; little-endian, 36 bytes.
+#define POSE_OUT_EVERY 4
+static int pose_out_port = 47995, pose_out_sock = -1;
+static struct sockaddr_in pose_out_addr;
+static unsigned pose_out_n;
+
 static void publish(const float *rate, uint64_t t_host) {
     pthread_mutex_lock(&pose_lock);
     pose.q = q;
@@ -451,6 +472,13 @@ static void publish(const float *rate, uint64_t t_host) {
     pose.t_host = t_host;
     pose_valid = 1;
     pthread_mutex_unlock(&pose_lock);
+    if (pose_out_sock >= 0 && pose_out_n++ % POSE_OUT_EVERY == 0) {
+        uint8_t b[36];
+        uint64_t ts = t_host - (uint64_t)clock_offset;
+        float f[4] = {q.w, q.x, q.y, q.z};
+        memcpy(b, "XDH1", 4), memcpy(b + 4, &ts, 8), memcpy(b + 12, &t_host, 8), memcpy(b + 20, f, 16);
+        sendto(pose_out_sock, b, sizeof b, MSG_DONTWAIT, (struct sockaddr *)&pose_out_addr, sizeof pose_out_addr);
+    }
 }
 
 /** The orientation from gravity, with yaw zero where the head faces. */
@@ -985,7 +1013,7 @@ static void eye_offset(const Pose *head, uint64_t target, float *out) {
 
 static const char *mirror_output = "HDMI-A-1";
 static char fifo_path[512];
-static atomic_int cmd_pacing, cmd_headlock, cmd_grid, cmd_predict, cmd_catch, cmd_quit, cmd_recentered, cmd_stab, cmd_vio;
+static atomic_int cmd_pacing, cmd_headlock, cmd_grid, cmd_predict, cmd_catch, cmd_quit, cmd_recentered, cmd_stab, cmd_vio, cmd_lens, cmd_lens_nudge, cmd_plane;
 
 static void command(const char *c) {
     if (!strcmp(c, "recenter")) {
@@ -1000,6 +1028,10 @@ static void command(const char *c) {
     else if (!strcmp(c, "pacing")) cmd_pacing++;
     else if (!strcmp(c, "headlock")) cmd_headlock++;
     else if (!strcmp(c, "grid")) cmd_grid++;
+    else if (!strcmp(c, "lens")) cmd_lens++;
+    else if (!strcmp(c, "lens+")) cmd_lens_nudge++;
+    else if (!strcmp(c, "lens-")) cmd_lens_nudge--;
+    else if (!strcmp(c, "plane")) cmd_plane++;
     else if (!strcmp(c, "predict+")) cmd_predict++;
     else if (!strcmp(c, "predict-")) cmd_predict--;
     else if (!strcmp(c, "catch+")) cmd_catch++;
@@ -1123,7 +1155,8 @@ int main(int argc, char **argv) {
     const char *display = "XREAL";
     // The head axes and gyro offset are the glasses' own: "-1s" for the 1S's files, none for the One's.
     const char *unit = "";
-    int headless = 0, picture_w = 1920, picture_h = 1080;
+    int headless = 0, picture_w = 1920, picture_h = 1080, lens_on = -1;
+    const char *lens_path = NULL;
     for (int i = 1; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "--tan-x")) tan_x = strtof(argv[i + 1], NULL);
         else if (!strcmp(argv[i], "--display")) display = argv[i + 1];
@@ -1135,7 +1168,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--tau")) tau_ms = atoi(argv[i + 1]) > 0 ? atoi(argv[i + 1]) : 150;
         else if (!strcmp(argv[i], "--catch")) catch_deg = atoi(argv[i + 1]) >= 0 ? atoi(argv[i + 1]) : 5;
         else if (!strcmp(argv[i], "--vio")) vio_port = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--pose-out")) pose_out_port = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--host-render")) host_render = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "--lens")) lens_path = argv[i + 1];
+        else if (!strcmp(argv[i], "--lens-on")) lens_on = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "--gyro-temp")) read_temps(argv[i + 1]);
         else if (!strcmp(argv[i], "--eye")) sscanf(argv[i + 1], "%f,%f,%f", &eye_in_imu[0], &eye_in_imu[1], &eye_in_imu[2]);
         else if (!strcmp(argv[i], "--display-q")) {
@@ -1148,7 +1184,7 @@ int main(int argc, char **argv) {
                 view_known = 1;
             }
         } else {
-            fprintf(stderr, "usage: xdesk [--tan-x T] [--picture WxH] [--unit SUFFIX] [--display-q X,Y,Z,W] [--display NAME] [--mirror OUTPUT|none] [--stab 0|1] [--tau MS] [--catch DEG] [--vio PORT] [--eye X,Y,Z] [--host-render 0|1] [--gyro-temp T:X,Y,Z/...] [--headless SECONDS]\n");
+            fprintf(stderr, "usage: xdesk [--tan-x T] [--picture WxH] [--unit SUFFIX] [--display-q X,Y,Z,W] [--display NAME] [--mirror OUTPUT|none] [--stab 0|1] [--tau MS] [--catch DEG] [--vio PORT] [--pose-out PORT] [--eye X,Y,Z] [--host-render 0|1] [--lens GRID] [--lens-on 0|1] [--gyro-temp T:X,Y,Z/...] [--headless SECONDS]\n");
             return 2;
         }
     }
@@ -1178,6 +1214,10 @@ int main(int argc, char **argv) {
     if (host_render) {
         stab_on = 0;
         hr_start();
+    }
+    if (pose_out_port > 0 && (pose_out_sock = socket(AF_INET, SOCK_DGRAM, 0)) >= 0) {
+        pose_out_addr = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons((uint16_t)pose_out_port)};
+        inet_pton(AF_INET, "127.0.0.1", &pose_out_addr.sin_addr);
     }
     pthread_t t;
     pthread_create(&t, NULL, imu_thread, NULL);
@@ -1233,6 +1273,7 @@ int main(int argc, char **argv) {
     app_init(win, mirror_output, tan_x, state_dir);
     app_set_command_handler(command);
     if (host_render) hr_init();
+    if (lens_path && lens_load(lens_path) == 0) lens_init(lens_on > 0);
     if (view_known) printf("drawing with the displays' axes from the factory calibration; the desk %+.1f deg from level\n", home_pitch());
     unsigned long shown = 0;
 
@@ -1265,6 +1306,26 @@ int main(int argc, char **argv) {
         if (atomic_exchange(&cmd_grid, 0) % 2) {
             grid = !grid;
             app_toast(grid ? "Grid on" : "Grid off");
+        }
+        if (atomic_exchange(&cmd_lens, 0) % 2) {
+            if (!lens_loaded()) app_toast("No lens grid (desk.py passes it from the factory calibration)");
+            else app_toast(lens_toggle() ? "Lens correction on" : "Lens correction off");
+        }
+        if (atomic_exchange(&cmd_plane, 0) % 2) {
+            if (!host_render) app_toast("The warp plane is host render's (desk.py --lsr)");
+            else {
+                float m = hr_plane_toggle();
+                printf("warp plane: %s\n", m > 10 ? "far away (the warp turns only)" : "1.6 m ahead");
+                app_toast(m > 10 ? "Warp plane far away: turns only (XREAL's SDK, xreal-spaces)" : "Warp plane 1.6 m ahead (the old way)");
+            }
+        }
+        int dl = atomic_exchange(&cmd_lens_nudge, 0);
+        if (dl) {
+            float strength = 0;
+            for (int k = 0; k < abs(dl); k++) strength = lens_nudge(dl);
+            char said[64];
+            snprintf(said, sizeof said, "Lens correction %.0f%%%s", strength * 100, lens_loaded() ? "" : " (no grid)");
+            app_toast(said);
         }
         if (atomic_exchange(&cmd_headlock, 0) % 2) {
             tracking = !tracking;
@@ -1329,7 +1390,9 @@ int main(int argc, char **argv) {
         if (valid && tracking && ready) eye_offset(&p, target, eye);
         app_eye(eye);
         app_home_pitch(home_pitch());
+        app_pad(lens_begin(w, h));
         app_draw(rot, ready, ready ? 3 : phase, grid, w, h);
+        lens_end(w, h);
         if (host_render) {
             // The pose drawn from, for the glasses to turn from; unless they have our poses to turn to,
             // no turn at all, so they show it as drawn (they then turn to none).

@@ -14,7 +14,7 @@
 //   arrange (Alt+Q, again or Esc to go back): the cursor is xdesk's own and lives in the world (the
 //          real one is locked under xdesk's window on the glasses' output). Drag an item to move it,
 //          drag a corner to size it (and a side, once its shape is free); right click for its
-//          resolution, scale and curve; double click: back to use, there. The rest is on keys of the
+//          resolution, scale, brightness and curve; double click: back to use, there. The rest is on keys of the
 //          user's choosing (keys.c; K opens the panel that changes them): by default Shift+wheel
 //          brings an item closer or pushes it away, the wheel zooms (in host render the space, see
 //          scale_space), the arrows turn and tilt it, Q and E roll it (Shift: a degree at a time),
@@ -24,12 +24,17 @@
 //
 // From any window, Alt+W closes what the cursor is on, display and all: a window's app and its
 // display, or a virtual monitor and its apps (or, as the settings have it, its apps go to a monitor).
+// Alt+Shift+- and Alt+Shift+= make what the cursor is on dimmer or brighter, kept with it in the layout.
+// Alt+Shift+F changes how every picture is sampled into the frame: trilinear (as it was), XRealDesk's
+// sharp filter (the default: bicubic up close, a Catmull-Rom shrink at 1.2 to 3.2 picture pixels a
+// frame pixel), or sharp+ (that and a clamped sharpen); kept in the settings file (window-filter).
 //
 // The keys panel, the layouts panel and the settings hang in the room where they were opened (panels
 // below), drawn into a picture of their own and shown like an item. The settings: where new things
 // are put (at the cursor or where the viewer looks), the resolution and scale a window's new display
-// and a new virtual monitor get, and what closing a virtual monitor does with its apps; kept in
-// <config>/xreal-desk/settings.
+// and a new virtual monitor get, what closing a virtual monitor does with its apps, and how far
+// bright pictures are dimmed (each picture's mean light is measured as it comes in: a white page is
+// dimmed, a dark one left alone); kept in <config>/xreal-desk/settings.
 //
 // Every item sits on a sphere around the head, facing it: a direction (yaw right of ahead, pitch
 // above the horizon, degrees), a distance and a width (metres, along the curve if it's curved:
@@ -61,6 +66,7 @@
 #include "capture.h"
 #include "displays.h"
 #include "glasses.h"
+#include "handview.h"
 #include "hypr.h"
 #include "keys.h"
 #include "text.h"
@@ -100,6 +106,10 @@
 #define CURVE_STEPS 48
 #define TURN_STEP 5.0f        // arrows, Q and E: degrees per press (1 with Shift)
 #define MAX_TURN 75.0f        // turned or tilted further, it would be seen nearly edge on
+#define BRIGHTNESS_MIN 0.2f
+#define BRIGHTNESS_STEP 0.1f
+#define DIM_DOWN_S 0.02f      // the dimming follows a brighter picture this quickly (time constant)
+#define DIM_UP_S 0.6f         // and a darker one this slowly, so scrolling doesn't flicker
 #define DEG 57.29578f
 
 static const float ACCENT[4] = {79 / 255.0f, 195 / 255.0f, 247 / 255.0f, 1};
@@ -179,6 +189,7 @@ typedef struct {
     float width, distance; // metres; along the curve if curved
     float turn, tilt, roll; // degrees, about its centre: from facing the viewer
     int curved;
+    float brightness;      // the user's, 0.2 to 1: its picture's values times this
     int dormant;           // a window from the layout not found (yet): kept, not shown
     uint64_t seek_until;   // looked for until then
     int empty;             // a window's display with no window: the next opened on it fills it
@@ -198,6 +209,9 @@ typedef struct {
     Capture *cap;
     GLuint tex;
     int tex_w, tex_h, bgr;
+    int mips, mipmapped;   // its mipmaps are of the picture now; it's sampled through them (draw_picture)
+    float light;           // its picture's mean light (linear, 0 black to 1 all white), -1 before one
+    float dim;             // the settings' dimming of it now, as it follows its light (0: not yet)
     int x, y, w, h;        // where Hyprland has it (layout pixels)
     int bar;               // the height of the bar along its top (its sides don't cross there)
     int present, reachable; // Hyprland has it; the cursor can be put on it
@@ -218,12 +232,26 @@ static uint64_t dirty_at, started_at;
 static int testing; // XDESK_TEST: offscreen, with someone's desk perhaps running: no displays, no apps
 
 // The settings (S): where new things go, a new display's pixels and scale (a window's, empty or not,
-// and a virtual monitor's), and whether closing a virtual monitor closes its apps or moves them.
+// and a virtual monitor's), whether closing a virtual monitor closes its apps or moves them, and how
+// far bright pictures are dimmed.
 typedef struct {
     int w, h;
     float scale;
 } Shape;
 static int place_at_cursor = 1, close_moves_apps;
+// Bright pictures dimmed: white is hard on the eyes in the glasses, dark pictures aren't. Each display
+// gives off at most as much light, on average, as a white one shown at DIM_WHITE (a pixel value); a
+// darker picture is left alone, a brighter one dimmed to it. Off, gentle, medium, strong.
+static const float DIM_WHITE[] = {1, 0.8f, 0.65f, 0.5f};
+static const char *DIM_NAMES[] = {"off", "gentle", "medium", "strong"};
+#define DIM_LEVELS 4
+static int dim_level = 2;
+// How a window's or monitor's picture is sampled into the frame (Alt+Shift+F, command filter):
+// trilinear, as it always was; XRealDesk's filter, chosen per pixel by how many of the picture's
+// pixels fall on it (draw_picture); or that and a sharpen clamped to the pixels around (no halos).
+enum { WF_TRILINEAR, WF_SHARP, WF_SHARP_PLUS, WF_COUNT };
+static const char *FILTER_IDS[WF_COUNT] = {"trilinear", "sharp", "sharp+"};
+static int window_filter = WF_SHARP;
 static Shape new_window = {1920, 1200, 1.5f}, new_virtual = {1920, 1200, 1.5f};
 static char settings_path[512];
 
@@ -235,6 +263,14 @@ static void load_settings(void) {
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "place %31s", word) == 1) place_at_cursor = strcmp(word, "gaze") != 0;
         else if (sscanf(line, "close-virtual %31s", word) == 1) close_moves_apps = !strcmp(word, "move");
+        else if (sscanf(line, "dim-bright %31s", word) == 1) {
+            for (int k = 0; k < DIM_LEVELS; k++)
+                if (!strcmp(word, DIM_NAMES[k])) dim_level = k;
+        }
+        else if (sscanf(line, "window-filter %31s", word) == 1) {
+            for (int k = 0; k < WF_COUNT; k++)
+                if (!strcmp(word, FILTER_IDS[k])) window_filter = k;
+        }
         else if (sscanf(line, "%31s %d %d %f", word, &sh.w, &sh.h, &sh.scale) == 4 && (!strcmp(word, "window") || !strcmp(word, "virtual"))) {
             sh.w = (int)clampf((float)sh.w, 320, 7680) & ~1, sh.h = (int)clampf((float)sh.h, 240, 4320) & ~1;
             sh.scale = clean_scale(sh.w, sh.h, clampf(sh.scale, 0.5f, 3));
@@ -253,9 +289,9 @@ static void save_settings(void) {
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "# xdesk settings (the S panel while arranging)\n"
-               "place %s\nwindow %d %d %.4g\nvirtual %d %d %.4g\nclose-virtual %s\n",
+               "place %s\nwindow %d %d %.4g\nvirtual %d %d %.4g\nclose-virtual %s\ndim-bright %s\nwindow-filter %s\n",
             place_at_cursor ? "cursor" : "gaze", new_window.w, new_window.h, new_window.scale, new_virtual.w, new_virtual.h, new_virtual.scale,
-            close_moves_apps ? "move" : "apps");
+            close_moves_apps ? "move" : "apps", DIM_NAMES[dim_level], FILTER_IDS[window_filter]);
     fclose(f);
     rename(tmp, settings_path);
 }
@@ -270,6 +306,17 @@ static float aspect_of(const Item *it) {
     if (it->w > 0 && it->h > 0) return (float)it->w / (float)it->h;
     return 16.0f / 9.0f;
 }
+
+/** What the settings' dimming makes of [it] as its picture is now: a gain on its pixel values that
+ * keeps the light it gives off within a white one's at the level (a value v gives off about v^2.2 of
+ * white's light). Its own brightness goes on top, so each step of that is seen. */
+static float dim_target(const Item *it) {
+    float cap = powf(DIM_WHITE[dim_level], 2.2f);
+    return it->light > cap ? powf(cap / it->light, 1 / 2.2f) : 1;
+}
+
+/** What [it]'s picture's values are multiplied by now: its brightness, and the dimming. */
+static float gain_of(const Item *it) { return it->brightness * (it->dim > 0 ? it->dim : 1); }
 
 /** An item in the world: its centre, its right, up and facing (unit; the facing points away from the
  * viewer), half its width and height, and the curve's radius (metres). */
@@ -387,23 +434,23 @@ static void sanitize(char *s) {
 
 /** The items and the zoom, as the layout file has them. */
 static void write_items(FILE *f) {
-    fprintf(f, "# xdesk layout (degrees, metres). output: name yaw pitch width distance curved turn tilt roll\n"
-               "# window: stableID class title yaw pitch width distance curved pixels-wide pixels-high scale free-shape turn tilt roll\n"
+    fprintf(f, "# xdesk layout (degrees, metres). output: name yaw pitch width distance curved turn tilt roll brightness\n"
+               "# window: stableID class title yaw pitch width distance curved pixels-wide pixels-high scale free-shape turn tilt roll brightness\n"
                "# empty (a window's display, empty) and virtual (a virtual monitor): as a window, from yaw on\n");
     if (space_zoom != 1) fprintf(f, "zoom %.4f\n", space_zoom);
     for (int i = 0; i < item_count; i++) {
         Item *it = &items[i];
         if (it->kind == OUTPUT) {
-            fprintf(f, "output %s %.2f %.2f %.3f %.3f %d %.1f %.1f %.1f\n", it->key, it->yaw, it->pitch, it->width, it->distance, it->curved,
-                    it->turn, it->tilt, it->roll);
+            fprintf(f, "output %s %.2f %.2f %.3f %.3f %d %.1f %.1f %.1f %.2f\n", it->key, it->yaw, it->pitch, it->width, it->distance, it->curved,
+                    it->turn, it->tilt, it->roll, it->brightness);
         } else if (it->kind == VIRTUAL || (it->empty && !it->cls[0])) {
             // An empty one that came from a window not found keeps its class: its app is looked for next time.
-            fprintf(f, "%s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f\n", it->kind == VIRTUAL ? "virtual" : "empty", it->yaw, it->pitch,
-                    it->width, it->distance, it->curved, it->px_w, it->px_h, it->scale, it->free_shape, it->turn, it->tilt, it->roll);
+            fprintf(f, "%s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f %.2f\n", it->kind == VIRTUAL ? "virtual" : "empty", it->yaw, it->pitch,
+                    it->width, it->distance, it->curved, it->px_w, it->px_h, it->scale, it->free_shape, it->turn, it->tilt, it->roll, it->brightness);
         } else {
-            fprintf(f, "window %s %s %s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f\n", it->key, it->cls[0] ? it->cls : "-",
+            fprintf(f, "window %s %s %s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f %.2f\n", it->key, it->cls[0] ? it->cls : "-",
                     it->title[0] ? it->title : "-", it->yaw, it->pitch, it->width, it->distance, it->curved, it->px_w, it->px_h,
-                    it->scale, it->free_shape, it->turn, it->tilt, it->roll);
+                    it->scale, it->free_shape, it->turn, it->tilt, it->roll, it->brightness);
         }
     }
 }
@@ -430,7 +477,7 @@ static Item *add_item(int kind, const char *key, const char *cls) {
     it->kind = kind;
     snprintf(it->key, sizeof it->key, "%s", key);
     snprintf(it->cls, sizeof it->cls, "%s", cls ? cls : "");
-    it->distance = DEFAULT_DISTANCE;
+    it->distance = DEFAULT_DISTANCE, it->brightness = 1, it->light = -1;
     it->width = width_for(0, 50 / DEG, DEFAULT_DISTANCE);
     const Shape *shape = kind == VIRTUAL ? &new_virtual : &new_window;
     it->px_w = shape->w, it->px_h = shape->h, it->scale = clean_scale(shape->w, shape->h, shape->scale);
@@ -460,22 +507,22 @@ static void remove_item(int i) { remove_item_closing(i, 0); }
 /** A layout file's item line into [it] (zeroed first; a window is dormant until found): 1, else 0. */
 static int parse_item(const char *line, Item *it) {
     char kind[16], key[64], cls[64] = "-", title[64] = "-";
-    float yaw, pitch, width, distance, scale = 1, turn = 0, tilt = 0, roll = 0;
+    float yaw, pitch, width, distance, scale = 1, turn = 0, tilt = 0, roll = 0, bright = 1;
     int curved = 0, pw = DISPLAY_W, ph = DISPLAY_H, free_shape = 0;
     memset(it, 0, sizeof *it);
     if (sscanf(line, "%15s", kind) < 1 || kind[0] == '#') return 0;
     if ((!strcmp(kind, "empty") || !strcmp(kind, "virtual")) &&
-        sscanf(line, "%*s %f %f %f %f %d %d %d %f %d %f %f %f", &yaw, &pitch, &width, &distance, &curved, &pw, &ph, &scale, &free_shape, &turn,
-               &tilt, &roll) >= 9) {
+        sscanf(line, "%*s %f %f %f %f %d %d %d %f %d %f %f %f %f", &yaw, &pitch, &width, &distance, &curved, &pw, &ph, &scale, &free_shape, &turn,
+               &tilt, &roll, &bright) >= 9) {
         it->kind = kind[0] == 'v' ? VIRTUAL : WINDOW, it->empty = kind[0] == 'e';
         snprintf(key, sizeof key, "%s", "");
     } else if (sscanf(line, "%15s %63s", kind, key) < 2) {
         return 0;
     } else if (!strcmp(kind, "output") &&
-        sscanf(line, "%*s %*s %f %f %f %f %d %f %f %f", &yaw, &pitch, &width, &distance, &curved, &turn, &tilt, &roll) >= 4) {
+        sscanf(line, "%*s %*s %f %f %f %f %d %f %f %f %f", &yaw, &pitch, &width, &distance, &curved, &turn, &tilt, &roll, &bright) >= 4) {
         it->kind = OUTPUT;
-    } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %63s %f %f %f %f %d %d %d %f %d %f %f %f", cls, title, &yaw, &pitch, &width,
-                                                 &distance, &curved, &pw, &ph, &scale, &free_shape, &turn, &tilt, &roll) >= 11) {
+    } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %63s %f %f %f %f %d %d %d %f %d %f %f %f %f", cls, title, &yaw, &pitch, &width,
+                                                 &distance, &curved, &pw, &ph, &scale, &free_shape, &turn, &tilt, &roll, &bright) >= 11) {
         it->kind = WINDOW, it->dormant = 1;
     } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %f %f %f %f", cls, &yaw, &pitch, &width, &distance) == 5) {
         it->kind = WINDOW, it->dormant = 1; // before windows had displays
@@ -489,7 +536,7 @@ static int parse_item(const char *line, Item *it) {
     it->yaw = wrap(yaw), it->pitch = clampf(pitch, -MAX_PITCH, MAX_PITCH);
     it->distance = clampf(distance, MIN_DISTANCE, MAX_DISTANCE), it->width = fmaxf(0.02f, width);
     it->turn = clampf(turn, -MAX_TURN, MAX_TURN), it->tilt = clampf(tilt, -MAX_TURN, MAX_TURN), it->roll = wrap(roll);
-    it->curved = curved != 0;
+    it->curved = curved != 0, it->brightness = clampf(bright, BRIGHTNESS_MIN, 1), it->light = -1;
     it->px_w = (int)clampf((float)pw, 320, 7680) & ~1, it->px_h = (int)clampf((float)ph, 240, 4320) & ~1;
     it->scale = clean_scale(it->px_w, it->px_h, clampf(scale, 0.5f, 3)), it->free_shape = free_shape != 0;
     return 1;
@@ -498,7 +545,7 @@ static int parse_item(const char *line, Item *it) {
 /** Where [from] is and how it's shaped, onto [it]. */
 static void place_as(Item *it, const Item *from) {
     it->yaw = from->yaw, it->pitch = from->pitch, it->width = from->width, it->distance = from->distance;
-    it->turn = from->turn, it->tilt = from->tilt, it->roll = from->roll, it->curved = from->curved;
+    it->turn = from->turn, it->tilt = from->tilt, it->roll = from->roll, it->curved = from->curved, it->brightness = from->brightness;
     if (has_display(it)) it->px_w = from->px_w, it->px_h = from->px_h, it->scale = from->scale, it->free_shape = from->free_shape;
 }
 
@@ -900,6 +947,7 @@ static float eye[3];
 
 void app_eye(const float *e) { memcpy(eye, e, sizeof eye); }
 static int view_w = 1920, view_h = 1080;
+static int lens_pad; // how far past the picture's edges the frame is drawn, px (app_pad)
 static GlassesState glasses;
 
 void app_home_pitch(float degrees) { home = degrees; }
@@ -912,15 +960,21 @@ void app_host_render(void) { host_render = 1; }
 
 float app_tan_x(void) { return host_render ? base_tan_x : (glasses.known ? glasses.tan_x : base_tan_x) / zoom; }
 
-/** Screen pixel of world direction [d], with the head as last drawn; 0 if behind or off screen. */
-static int project(const float *d, float *px, float *py) {
+/** Screen pixel of world direction [d], with the head as last drawn, on the picture or past its
+ * edges; 0 if not ahead. */
+static int project_ahead(const float *d, float *px, float *py) {
     float tx = app_tan_x(), ty = tx * (float)view_h / (float)view_w;
     float vx = head[0] * d[0] + head[3] * d[1] + head[6] * d[2];
     float vy = head[1] * d[0] + head[4] * d[1] + head[7] * d[2];
     float vz = head[2] * d[0] + head[5] * d[1] + head[8] * d[2];
     if (vz > -0.02f) return 0;
     *px = (vx / -vz / tx + 1) / 2 * (float)view_w, *py = (1 - vy / -vz / ty) / 2 * (float)view_h;
-    return *px >= 0 && *px < view_w && *py >= 0 && *py < view_h;
+    return 1;
+}
+
+/** Screen pixel of world direction [d]; 0 if behind or off screen. */
+static int project(const float *d, float *px, float *py) {
+    return project_ahead(d, px, py) && *px >= 0 && *px < view_w && *py >= 0 && *py < view_h;
 }
 
 static void gaze(float *d) { d[0] = -head[2], d[1] = -head[5], d[2] = -head[8]; }
@@ -948,8 +1002,8 @@ static int desk_item = -1, warp_item = -1, prev_ok, prev_x, prev_y, focus_item =
 static float desk_u = 0.5f, desk_v = 0.5f;
 static uint64_t warp_at, focus_at, rescued_at, monitor_focus_at;
 // The right-click menu: pages of rows, hung where it was opened.
-enum { PAGE_MAIN, PAGE_RESOLUTION, PAGE_SCALE };
-enum { M_NONE, M_PAGE, M_BACK, M_RESOLUTION, M_FREE, M_SCALE_HEAD, M_SLIDER, M_CURVE, M_SQUARE, M_OUT };
+enum { PAGE_MAIN, PAGE_RESOLUTION, PAGE_SCALE, PAGE_BRIGHTNESS };
+enum { M_NONE, M_PAGE, M_BACK, M_RESOLUTION, M_FREE, M_SCALE_HEAD, M_SLIDER, M_CURVE, M_SQUARE, M_OUT, M_BRIGHTNESS };
 #define MAX_ROWS 20
 typedef struct {
     char text[200];
@@ -1448,6 +1502,33 @@ static void close_here(void) {
     app_toast(t);
 }
 
+static void brightness_toast(const Item *it) {
+    char t[200];
+    const char *name = it->name[0] ? it->name : it->kind == VIRTUAL ? "Virtual monitor" : "Display";
+    float now = it->brightness * dim_target(it);
+    if (now < it->brightness - 0.005f)
+        snprintf(t, sizeof t, "%.80s: brightness %.0f%%   (%.0f%% while its picture is this bright)", name, it->brightness * 100, now * 100);
+    else
+        snprintf(t, sizeof t, "%.80s: brightness %.0f%%", name, it->brightness * 100);
+    app_toast(t);
+}
+
+static void set_brightness(Item *it, float b) {
+    it->brightness = clampf(roundf(b / BRIGHTNESS_STEP) * BRIGHTNESS_STEP, BRIGHTNESS_MIN, 1);
+    touch();
+    brightness_toast(it);
+}
+
+/** Alt+Shift+- and =: the brightness of what the cursor is on, a step down ([dir] < 0) or up. */
+static void brightness_here(int dir) {
+    int i = mode == ARRANGE ? hover : desk_item;
+    if (i < 0 || i >= item_count) {
+        app_toast("Point at a display to change its brightness");
+        return;
+    }
+    set_brightness(&items[i], items[i].brightness + (float)dir * BRIGHTNESS_STEP);
+}
+
 /** Where a new item goes: at the world cursor while arranging, if the settings say so; else where
  * the viewer looks. */
 static void new_place(float *d) {
@@ -1695,6 +1776,15 @@ static void open_menu(int i, int page) {
         add_row("", M_SCALE_HEAD, 0); // drawn from slide_scale
         add_row("", M_SLIDER, 0);
         slide_scale = it->scale;
+    } else if (page == PAGE_BRIGHTNESS) {
+        snprintf(t, sizeof t, "‹  <b>Brightness</b>  <span foreground='#a8b0c0'>%.60s   (%s and %s with the cursor on it)</span>", name,
+                 kt(K_DIMMER), kt(K_BRIGHTER));
+        add_row(t, M_BACK, 0);
+        int at = (int)roundf(it->brightness / BRIGHTNESS_STEP);
+        for (int k = (int)roundf(1 / BRIGHTNESS_STEP); k >= (int)roundf(BRIGHTNESS_MIN / BRIGHTNESS_STEP); k--) {
+            snprintf(t, sizeof t, "%s  %.0f%%", k == at ? "●" : "○", (float)k * BRIGHTNESS_STEP * 100);
+            add_row(t, M_BRIGHTNESS, k);
+        }
     } else {
         snprintf(t, sizeof t, "<b>%.70s</b>", name);
         add_row(t, M_NONE, 0);
@@ -1704,6 +1794,13 @@ static void open_menu(int i, int page) {
             snprintf(t, sizeof t, "Scale   <b>%.4g×</b>   <span foreground='#a8b0c0'>lays out %d × %d</span>   ›", it->scale, lw, lh);
             add_row(t, M_PAGE, PAGE_SCALE);
         }
+        float g = it->brightness * dim_target(it);
+        if (g < it->brightness - 0.005f)
+            snprintf(t, sizeof t, "Brightness   <b>%.0f%%</b>   <span foreground='#a8b0c0'>%.0f%% while its picture is this bright</span>   ›",
+                     it->brightness * 100, g * 100);
+        else
+            snprintf(t, sizeof t, "Brightness   <b>%.0f%%</b>   ›", it->brightness * 100);
+        add_row(t, M_PAGE, PAGE_BRIGHTNESS);
         snprintf(t, sizeof t, "%s  Curved around you", it->curved ? "●" : "○");
         add_row(t, M_CURVE, 0);
         if (it->turn != 0 || it->tilt != 0 || it->roll != 0) {
@@ -1790,6 +1887,10 @@ static void menu_do(int k) {
     case M_CURVE: toggle_curve(i); break;
     case M_SQUARE: square_up(i); break;
     case M_OUT: take_out(i); break;
+    case M_BRIGHTNESS:
+        set_brightness(it, (float)menu[k].value * BRIGHTNESS_STEP);
+        open_menu(i, PAGE_BRIGHTNESS); // kept open, to try the next
+        return;
     default: return;
     }
     menu_rows = 0;
@@ -2065,6 +2166,8 @@ void app_command(const char *line) {
     pthread_mutex_unlock(&cmd_lock);
 }
 
+static void cycle_filter(void);
+
 static void run_command(const char *c) {
     if (!strcmp(c, "arrange") || !strcmp(c, "space")) {
         // Alt+Q: into arranging, or out of it onto what the cursor points at.
@@ -2074,6 +2177,10 @@ static void run_command(const char *c) {
         toggle_window();
     } else if (!strcmp(c, "close")) {
         close_here();
+    } else if (!strcmp(c, "brightness-") || !strcmp(c, "brightness+")) {
+        brightness_here(c[10] == '+' ? 1 : -1);
+    } else if (!strcmp(c, "filter")) {
+        cycle_filter();
     } else if (!strcmp(c, "add-monitor")) {
         add_monitor();
     } else if (!strcmp(c, "zoom-reset")) {
@@ -2222,7 +2329,8 @@ static const char *QUAD_VERTEX =
 // Mode 0: a mirrored picture, opaque. 1: a flat colour. 2: text (premultiplied BGRA). 3: the
 // cursor, a white disc with a dark rim. 4: an empty display, black with a rounded white line inside
 // its edge (tint: its width over its height, then the line's width, the corners' radius and how far
-// in, as fractions of its height). Everything comes out premultiplied.
+// in, as fractions of its height). 5: a disc of the tint's colour. 6: a line, the tint's colour, its
+// long edges (v 0 and 1) smoothed. Everything comes out premultiplied.
 static const char *QUAD_FRAGMENT =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -2248,6 +2356,14 @@ static const char *QUAD_FRAGMENT =
     "    float w = fwidth(d);\n"
     "    float a = 1.0 - smoothstep(tint.y * 0.5 - w, tint.y * 0.5 + w, abs(d));\n"
     "    color = vec4(vec3(0.92 * a), 1.0);\n"
+    "  } else if (mode == 5) {\n"
+    "    float r = length(uv * 2.0 - 1.0);\n"
+    "    float a = (1.0 - smoothstep(1.0 - 2.0 * fwidth(r), 1.0, r)) * tint.a;\n"
+    "    color = vec4(tint.rgb * a, a);\n"
+    "  } else if (mode == 6) {\n"
+    "    float r = abs(uv.y * 2.0 - 1.0);\n"
+    "    float a = (1.0 - smoothstep(1.0 - 2.0 * fwidth(r), 1.0, r)) * tint.a;\n"
+    "    color = vec4(tint.rgb * a, a);\n"
     "  } else {\n"
     "    float r = length(uv * 2.0 - 1.0);\n"
     "    float a = 1.0 - smoothstep(0.85, 1.0, r);\n"
@@ -2256,9 +2372,141 @@ static const char *QUAD_FRAGMENT =
     "  }\n"
     "}\n";
 
-static GLuint sky_prog, quad_prog, vao, vbo;
+// A window's or monitor's picture through XRealDesk's filter (MIT; its RendererShaders.swift,
+// shadeScreen, catmullRom, crShrink), picked per pixel by the footprint: how many of the picture's
+// pixels one pixel of the frame covers. Under 1.2, Catmull-Rom bicubic from 9 bilinear taps (eased to
+// bilinear from 0.9), so edges stay crisp between pixels; to 3.2, a Catmull-Rom shrink [scale] picture
+// pixels a unit of its kernel (0.75 x the footprint), clamped to the pixels within one unit (no
+// halos), so text doesn't shimmer as its phase drifts; past that, the mipmaps, anisotropic. [sharpen]
+// above 0: an unsharp mask one frame pixel wide, clamped to its four neighbours. Values are filtered as
+// they come (gamma-encoded, as the trilinear mode does), times [tint], opaque.
+//
+// One change from XRealDesk: its shrink is always 6 x 6 pixels, so its scale stops at 1.5 (a footprint
+// of 2), and from 2 to 3.2 it aliases: offscreen, small text at 2.5 and 3 came out 4 to 5 dB further
+// from a Lanczos shrink than trilinear's, strokes broken. Past scale 1.5 it's 10 x 10 here
+// (crShrinkWide), so the scale keeps to 0.75 x the footprint up to 3.2: then it beats trilinear at
+// every footprint measured (docs/spatial-desk.md, section 11).
+static const char *WINDOW_FRAGMENT =
+    "#version 300 es\n"
+    "precision highp float;\n"
+    "precision highp int;\n"
+    "in vec2 uv;\n"
+    "uniform sampler2D tex;\n"
+    "uniform float bgr, sharpen;\n"
+    "uniform vec4 tint;\n"
+    "out vec4 color;\n"
+    "vec3 catmullRom(vec2 p, vec2 size) {\n"
+    "  vec2 at = p * size;\n"
+    "  vec2 t1 = floor(at - 0.5) + 0.5;\n"
+    "  vec2 f = at - t1;\n"
+    "  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));\n"
+    "  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);\n"
+    "  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));\n"
+    "  vec2 w3 = f * f * (-0.5 + 0.5 * f);\n"
+    "  vec2 w12 = w1 + w2;\n"
+    "  vec2 t0 = (t1 - 1.0) / size, t3 = (t1 + 2.0) / size, t12 = (t1 + w2 / w12) / size;\n"
+    "  vec3 r = textureLod(tex, vec2(t0.x, t0.y), 0.0).rgb * w0.x * w0.y;\n"
+    "  r += textureLod(tex, vec2(t12.x, t0.y), 0.0).rgb * w12.x * w0.y;\n"
+    "  r += textureLod(tex, vec2(t3.x, t0.y), 0.0).rgb * w3.x * w0.y;\n"
+    "  r += textureLod(tex, vec2(t0.x, t12.y), 0.0).rgb * w0.x * w12.y;\n"
+    "  r += textureLod(tex, vec2(t12.x, t12.y), 0.0).rgb * w12.x * w12.y;\n"
+    "  r += textureLod(tex, vec2(t3.x, t12.y), 0.0).rgb * w3.x * w12.y;\n"
+    "  r += textureLod(tex, vec2(t0.x, t3.y), 0.0).rgb * w0.x * w3.y;\n"
+    "  r += textureLod(tex, vec2(t12.x, t3.y), 0.0).rgb * w12.x * w3.y;\n"
+    "  r += textureLod(tex, vec2(t3.x, t3.y), 0.0).rgb * w3.x * w3.y;\n"
+    "  return clamp(r, 0.0, 1.0);\n"
+    "}\n"
+    "float crWeight(float x) {\n"
+    "  x = abs(x);\n"
+    "  if (x < 1.0) return (1.5 * x - 2.5) * x * x + 1.0;\n"
+    "  if (x < 2.0) return ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0;\n"
+    "  return 0.0;\n"
+    "}\n"
+    "vec3 crShrink(vec2 p, ivec2 size, float scale) {\n"
+    "  vec2 at = p * vec2(size) - 0.5;\n"
+    "  vec2 base = floor(at);\n"
+    "  vec2 f = at - base;\n"
+    "  float wx[6], wy[6];\n"
+    "  float sx = 0.0, sy = 0.0;\n"
+    "  for (int k = 0; k < 6; k++) {\n"
+    "    wx[k] = crWeight((float(k - 2) - f.x) / scale);\n"
+    "    wy[k] = crWeight((float(k - 2) - f.y) / scale);\n"
+    "    sx += wx[k];\n"
+    "    sy += wy[k];\n"
+    "  }\n"
+    "  ivec2 b = ivec2(base) - 2, last = size - 1;\n"
+    "  vec3 acc = vec3(0.0), lo = vec3(1.0), hi = vec3(0.0);\n"
+    "  for (int j = 0; j < 6; j++) {\n"
+    "    int ty = clamp(b.y + j, 0, last.y);\n"
+    "    vec3 row = vec3(0.0);\n"
+    "    for (int i = 0; i < 6; i++) {\n"
+    "      vec3 c = texelFetch(tex, ivec2(clamp(b.x + i, 0, last.x), ty), 0).rgb;\n"
+    "      row += c * wx[i];\n"
+    "      if (i >= 1 && i <= 4 && j >= 1 && j <= 4 && abs(float(i - 2) - f.x) <= scale && abs(float(j - 2) - f.y) <= scale) {\n"
+    "        lo = min(lo, c);\n"
+    "        hi = max(hi, c);\n"
+    "      }\n"
+    "    }\n"
+    "    acc += row * wy[j];\n"
+    "  }\n"
+    "  return clamp(acc / max(sx * sy, 1e-4), lo, hi);\n"
+    "}\n"
+    "vec3 crShrinkWide(vec2 p, ivec2 size, float scale) {\n"
+    "  vec2 at = p * vec2(size) - 0.5;\n"
+    "  vec2 base = floor(at);\n"
+    "  vec2 f = at - base;\n"
+    "  float wx[10], wy[10];\n"
+    "  float sx = 0.0, sy = 0.0;\n"
+    "  for (int k = 0; k < 10; k++) {\n"
+    "    wx[k] = crWeight((float(k - 4) - f.x) / scale);\n"
+    "    wy[k] = crWeight((float(k - 4) - f.y) / scale);\n"
+    "    sx += wx[k];\n"
+    "    sy += wy[k];\n"
+    "  }\n"
+    "  ivec2 b = ivec2(base) - 4, last = size - 1;\n"
+    "  vec3 acc = vec3(0.0), lo = vec3(1.0), hi = vec3(0.0);\n"
+    "  for (int j = 0; j < 10; j++) {\n"
+    "    int ty = clamp(b.y + j, 0, last.y);\n"
+    "    vec3 row = vec3(0.0);\n"
+    "    for (int i = 0; i < 10; i++) {\n"
+    "      vec3 c = texelFetch(tex, ivec2(clamp(b.x + i, 0, last.x), ty), 0).rgb;\n"
+    "      row += c * wx[i];\n"
+    "      if (abs(float(i - 4) - f.x) <= scale && abs(float(j - 4) - f.y) <= scale) {\n"
+    "        lo = min(lo, c);\n"
+    "        hi = max(hi, c);\n"
+    "      }\n"
+    "    }\n"
+    "    acc += row * wy[j];\n"
+    "  }\n"
+    "  return clamp(acc / max(sx * sy, 1e-4), lo, hi);\n"
+    "}\n"
+    "void main() {\n"
+    "  ivec2 isize = textureSize(tex, 0);\n"
+    "  vec2 size = vec2(isize), dx = dFdx(uv), dy = dFdy(uv);\n"
+    "  float footprint = max(length(dx * size), length(dy * size));\n"
+    "  vec2 p = clamp(uv, 0.0, 1.0);\n"
+    "  vec3 c;\n"
+    "  if (footprint < 1.2) {\n"
+    "    c = mix(catmullRom(p, size), textureLod(tex, p, 0.0).rgb, smoothstep(0.9, 1.2, footprint));\n"
+    "  } else if (footprint < 3.2) {\n"
+    "    float scale = clamp(footprint * 0.75, 1.0, 2.4);\n"
+    "    c = scale <= 1.5 ? crShrink(p, isize, scale) : crShrinkWide(p, isize, scale);\n"
+    "  } else {\n"
+    "    c = textureGrad(tex, p, dx, dy).rgb;\n"
+    "  }\n"
+    "  if (sharpen > 0.001 && footprint < 3.2) {\n"
+    "    vec3 n = textureLod(tex, p + dy, 0.0).rgb, s = textureLod(tex, p - dy, 0.0).rgb;\n"
+    "    vec3 e = textureLod(tex, p + dx, 0.0).rgb, w = textureLod(tex, p - dx, 0.0).rgb;\n"
+    "    vec3 blur = (n + s + e + w) * 0.25;\n"
+    "    c = clamp(c + (c - blur) * (sharpen * 1.6), min(c, min(min(n, s), min(e, w))), max(c, max(max(n, s), max(e, w))));\n"
+    "  }\n"
+    "  color = vec4((bgr > 0.5 ? c.bgr : c) * tint.rgb, 1.0);\n"
+    "}\n";
+
+static GLuint sky_prog, quad_prog, win_prog, vao, vbo;
 static GLint u_sky_rot, u_sky_tan, u_sky_grid, u_sky_home, u_sky_phase, u_sky_layer;
 static GLint u_mvp, u_mode, u_bgr, u_tint;
+static GLint u_win_mvp, u_win_bgr, u_win_tint, u_win_sharpen;
 static float anisotropy;
 
 static GLuint compile(GLenum type, const char *src) {
@@ -2308,12 +2556,13 @@ static void draw_quad(const float *mvp, const float c[4][3], int mode_, const fl
     draw_strip(mvp, v, 4, mode_, tint, bgr);
 }
 
-/** The item's surface, flat or curved, grown by [grow] metres all round. */
-static void draw_surface(const float *mvp, const Item *it, float grow, int mode_, const float *tint, float bgr) {
+/** The item's surface, flat or curved, grown by [grow] metres all round, as a triangle strip (a
+ * position and a uv each) into [v]: how many vertices. */
+static int surface_strip(const Item *it, float grow, float v[(CURVE_STEPS + 1) * 2 * 5]) {
     Surface s;
     surface_of(it, &s);
     int steps = it->curved ? CURVE_STEPS : 1;
-    float v[(CURVE_STEPS + 1) * 2 * 5], w = s.hw + grow, h = s.hh + grow;
+    float w = s.hw + grow, h = s.hh + grow;
     for (int j = 0; j <= steps; j++) {
         float f = (float)j / (float)steps;
         for (int k = 0; k < 2; k++) {
@@ -2322,7 +2571,13 @@ static void draw_surface(const float *mvp, const Item *it, float grow, int mode_
             o[3] = f, o[4] = (float)k;
         }
     }
-    draw_strip(mvp, v, (steps + 1) * 2, mode_, tint, bgr);
+    return (steps + 1) * 2;
+}
+
+/** The item's surface, flat or curved, grown by [grow] metres all round. */
+static void draw_surface(const float *mvp, const Item *it, float grow, int mode_, const float *tint, float bgr) {
+    float v[(CURVE_STEPS + 1) * 2 * 5];
+    draw_strip(mvp, v, surface_strip(it, grow, v), mode_, tint, bgr);
 }
 
 /** The part of surface [s] from [x0] to [x1] across and [y0] to [y1] up (metres from its centre,
@@ -2372,22 +2627,124 @@ static void draw_label_px(const float *screen, const Label *l, float x, float y,
     draw_quad(screen, c, 2, tint, 0);
 }
 
+/** A picture's mean light, linear (0 black, 1 all white), from about 16k of its [w] x [h] pixels (4
+ * bytes each, blue first if [bgr]). */
+static float mean_light(const uint8_t *px, int w, int h, int bgr) {
+    static float lin[256];
+    if (lin[255] == 0)
+        for (int k = 0; k < 256; k++) lin[k] = powf((float)k / 255, 2.2f);
+    int step = (int)fmaxf(1, sqrtf((float)w * (float)h / 16384)), r = bgr ? 2 : 0, b = bgr ? 0 : 2, n = 0;
+    float sum = 0;
+    for (int y = step / 2; y < h; y += step) {
+        const uint8_t *row = px + (size_t)y * (size_t)w * 4;
+        float line = 0;
+        for (int x = step / 2; x < w; x += step, n++) {
+            const uint8_t *p = row + (size_t)x * 4;
+            line += 0.2126f * lin[p[r]] + 0.7152f * lin[p[1]] + 0.0722f * lin[p[b]];
+        }
+        sum += line;
+    }
+    return n ? sum / (float)n : 0;
+}
+
+/** A new picture for [it]. Drawn through its mipmaps last time, it gets them now, before the frame is
+ * drawn (made in the middle of drawing, each cost 0.4 ms more: the driver makes them by drawing).
+ * Else none: draw_picture makes them if it's now drawn small enough to use them, and switches the
+ * filter only then (Mesa redoes the texture on each switch). */
 static void upload(void *ctx, const uint8_t *px, int w, int h, int bgr) {
     Item *it = ctx;
+    it->light = mean_light(px, w, h, bgr);
     if (!it->tex) {
         glGenTextures(1, &it->tex);
         glBindTexture(GL_TEXTURE_2D, it->tex);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         if (anisotropy > 1) glTexParameterf(GL_TEXTURE_2D, 0x84FE /* MAX_ANISOTROPY */, anisotropy);
+        it->mipmapped = 0;
     }
     glBindTexture(GL_TEXTURE_2D, it->tex);
     if (w != it->tex_w || h != it->tex_h) glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
     else glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, px);
-    glGenerateMipmap(GL_TEXTURE_2D);
+    it->mips = it->mipmapped;
+    if (it->mips) glGenerateMipmap(GL_TEXTURE_2D);
     it->tex_w = w, it->tex_h = h, it->bgr = bgr;
+}
+
+// Mipmaps cost a pass over each new picture, so they're made only for pictures drawn small enough to
+// use them (upload, draw_picture): trilinear samples them past one picture pixel to a frame pixel,
+// XRealDesk's filter only past 3.2 (each with a margin for the estimate below).
+static const float MIPS_FROM[WF_COUNT] = {0.75f, 2.8f, 2.8f};
+#define WINDOW_SHARPEN 0.35f // sharp+: XRealDesk's default strength
+
+/** The most picture pixels one frame pixel covers anywhere on [it], drawn through [mvp] (row-major) on
+ * a frame [fw] x [fh] pixels: the footprint as the window shader takes it (the longer of the picture's
+ * steps for one frame pixel across and one down), at 3 x 3 points over it. 0 if none is ahead. */
+static float picture_footprint(const float *mvp, const Item *it, int fw, int fh) {
+    if (it->tex_w <= 0 || it->tex_h <= 0) return 0;
+    Surface s;
+    surface_of(it, &s);
+    const float step = 4; // picture pixels
+    float most = 0, su = 2 * s.hw / (float)it->tex_w * step, sv = 2 * s.hh / (float)it->tex_h * step;
+    for (int j = 0; j < 3; j++)
+        for (int i = 0; i < 3; i++) {
+            float x = (float)(i - 1) * s.hw, y = (float)(1 - j) * s.hh;
+            float pts[3][2] = {{x, y}, {x + (i == 2 ? -su : su), y}, {x, y + (j == 0 ? -sv : sv)}}, at[3][2];
+            int ok = 1;
+            for (int k = 0; k < 3 && ok; k++) {
+                float p[3], c[4];
+                surface_point(&s, pts[k][0], pts[k][1], p, NULL);
+                for (int r = 0; r < 4; r++) c[r] = mvp[r * 4] * p[0] + mvp[r * 4 + 1] * p[1] + mvp[r * 4 + 2] * p[2] + mvp[r * 4 + 3];
+                if (c[3] < 1e-3f) ok = 0;
+                else at[k][0] = c[0] / c[3] * (float)fw / 2, at[k][1] = c[1] / c[3] * (float)fh / 2;
+            }
+            if (!ok) continue;
+            // Frame pixels per picture pixel along its rows (a, c) and down its columns (b, d); turned
+            // round, picture pixels per frame pixel: (d, -c) across and (-b, a) down, over the determinant.
+            float a = (at[1][0] - at[0][0]) / step, c = (at[1][1] - at[0][1]) / step;
+            float b = (at[2][0] - at[0][0]) / step, d = (at[2][1] - at[0][1]) / step, det = fabsf(a * d - b * c);
+            most = fmaxf(most, det < 1e-6f ? 1e6f : fmaxf(hypotf(d, c), hypotf(b, a)) / det);
+        }
+    return most;
+}
+
+/** [it]'s picture on its surface through the window filter chosen, its values times [tint]. */
+static void draw_picture(const float *mvp, Item *it, const float *tint, int fw, int fh) {
+    int need = picture_footprint(mvp, it, fw, fh) > MIPS_FROM[window_filter];
+    glBindTexture(GL_TEXTURE_2D, it->tex);
+    if (need && !it->mips) glGenerateMipmap(GL_TEXTURE_2D), it->mips = 1;
+    if (need != it->mipmapped) {
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, need ? GL_LINEAR_MIPMAP_LINEAR : GL_LINEAR);
+        it->mipmapped = need;
+    }
+    if (window_filter == WF_TRILINEAR) {
+        draw_surface(mvp, it, 0, 0, tint, (float)it->bgr);
+        return;
+    }
+    float v[(CURVE_STEPS + 1) * 2 * 5];
+    int count = surface_strip(it, 0, v);
+    glUseProgram(win_prog);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo);
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(sizeof(float) * 5 * (size_t)count), v, GL_STREAM_DRAW);
+    glUniformMatrix4fv(u_win_mvp, 1, GL_TRUE, mvp);
+    glUniform1f(u_win_bgr, (float)it->bgr);
+    glUniform4fv(u_win_tint, 1, tint);
+    glUniform1f(u_win_sharpen, window_filter == WF_SHARP_PLUS ? WINDOW_SHARPEN : 0);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, count);
+    glUseProgram(quad_prog);
+}
+
+/** Alt+Shift+F: the next way of sampling the pictures, kept in the settings. */
+static void cycle_filter(void) {
+    static const char *SAID[WF_COUNT] = {
+        "Window filter: trilinear (as before: mipmaps, one sample a pixel)",
+        "Window filter: XRealDesk sharp (bicubic up close, a 6×6 to 10×10 Catmull-Rom when shrunk)",
+        "Window filter: XRealDesk sharp+ (sharp, and a sharpen clamped to the pixels around)",
+    };
+    window_filter = (window_filter + 1) % WF_COUNT;
+    save_settings();
+    app_toast(SAID[window_filter]);
 }
 
 
@@ -2398,7 +2755,7 @@ static void upload(void *ctx, const uint8_t *px, int w, int h, int bgr) {
 // where each one was, in its pixels, for the cursor's ray to find. Drag it by anywhere else.
 
 enum { H_CLOSE = 1, H_CHIP, H_RESET, H_RESET_ALL, H_OPEN, H_OVER, H_DELETE, H_YES, H_NO, H_NEW, H_NAME_SAVE, H_NAME_CANCEL,
-       H_PLACE, H_RES, H_SCALE, H_CLOSE_APPS };
+       H_PLACE, H_RES, H_SCALE, H_CLOSE_APPS, H_DIM };
 #define HIT(kind, index) ((kind) << 8 | (index))
 #define PANEL_DISTANCE 1.0f
 #define CONFIRM_NS 4000000000ull
@@ -2420,6 +2777,7 @@ static char typed[48];
 // The keys panel's rows: what they do, their one or two actions, and where.
 enum { DESK_ROWS, GLOBAL_ROWS, TUNING_ROWS };
 #define NOT_HOST 8
+#define HOST_ONLY 16
 typedef struct {
     const char *text;
     Action a, b;
@@ -2449,6 +2807,8 @@ static const KeyRow KEY_ROWS[] = {
     {"Arrange the space, and back", K_ARRANGE, K_COUNT, GLOBAL_ROWS},
     {"The window used last in or out", K_ADD_WINDOW, K_COUNT, GLOBAL_ROWS},
     {"Close what the cursor is on, display and all", K_CLOSE, K_COUNT, GLOBAL_ROWS},
+    {"Brightness of what the cursor is on − · +", K_DIMMER, K_BRIGHTER, GLOBAL_ROWS},
+    {"Window filter: trilinear · sharp · sharp+", K_FILTER, K_COUNT, GLOBAL_ROWS},
     {"Recenter (face your front)", K_RECENTER, K_COUNT, GLOBAL_ROWS},
     {"Calibrate (glasses lying still)", K_CALIBRATE, K_COUNT, GLOBAL_ROWS},
     {"Angle grid", K_GRID, K_COUNT, GLOBAL_ROWS},
@@ -2457,6 +2817,9 @@ static const KeyRow KEY_ROWS[] = {
     {"Prediction − · +", K_PREDICT_DOWN, K_PREDICT_UP, TUNING_ROWS},
     {"Pacing: vsync or late", K_PACING, K_COUNT, TUNING_ROWS},
     {"Head-locked test", K_HEADLOCK, K_COUNT, TUNING_ROWS},
+    {"Lens correction on and off", K_LENS, K_COUNT, TUNING_ROWS},
+    {"Lens correction − · +", K_LENS_DOWN, K_LENS_UP, TUNING_ROWS},
+    {"Warp plane: far (turns only) or 1.6 m", K_PLANE, K_COUNT, TUNING_ROWS | HOST_ONLY},
     {"Stabilizer", K_STABILIZER, K_COUNT, TUNING_ROWS | NOT_HOST},
     {"Stabilizer catch-up − · +", K_CATCH_DOWN, K_CATCH_UP, TUNING_ROWS | NOT_HOST},
 };
@@ -2470,9 +2833,9 @@ static const KeyRow KEY_ROWS[] = {
 #define LP_ROW 74
 #define LP_SHOWN 6
 #define SP_W 1180
-#define SP_H 790
+#define SP_H 900
 
-static int shown_row(int k) { return !(KEY_ROWS[k].where & NOT_HOST) || !host_render; }
+static int shown_row(int k) { return host_render ? !(KEY_ROWS[k].where & NOT_HOST) : !(KEY_ROWS[k].where & HOST_ONLY); }
 
 static const char *row_text(int k) {
     if (KEY_ROWS[k].a == K_ZOOM_IN && host_render) return "Zoom the space in · out";
@@ -2892,6 +3255,15 @@ static void panel_press(void) {
         save_settings();
         app_toast(close_moves_apps ? "Closing a virtual monitor moves its apps to your monitor" : "Closing a virtual monitor closes its apps");
         break;
+    case H_DIM: {
+        dim_level = index;
+        save_settings();
+        char t[160];
+        if (dim_level) snprintf(t, sizeof t, "Bright screens dimmed: a white one shown at %.0f%%", DIM_WHITE[dim_level] * 100);
+        else snprintf(t, sizeof t, "Bright screens not dimmed");
+        app_toast(t);
+        break;
+    }
     }
 }
 
@@ -3061,8 +3433,8 @@ static void draw_shape_setting(const Shape *sh, int which, float y) {
 
 static void draw_settings_panel(void) {
     p_title("<b>Settings</b>");
-    p_text("<span foreground='#c8d0e0'>Where new things go, and the resolution and scale they're made at. Something already in the space: "
-           "right click it for its own.</span>",
+    p_text("<span foreground='#c8d0e0'>Where new things go, the resolution and scale they're made at, and how bright screens are shown. "
+           "Something already in the space: right click it for its own.</span>",
            17, 28, 82, panel_w - 56);
     char t[300];
     float y = 140, half = ((float)panel_w - 56 - 12) / 2;
@@ -3086,6 +3458,17 @@ static void draw_settings_panel(void) {
     p_text(t, 19, 28, y, 0);
     p_button("Closes its apps too", 28, y + 36, half, 44, HIT(H_CLOSE_APPS, 0), !close_moves_apps);
     p_button("Moves its apps to your monitor", 28 + half + 12, y + 36, half, 44, HIT(H_CLOSE_APPS, 1), close_moves_apps);
+    y += 110;
+    snprintf(t, sizeof t, "<b><span foreground='#4fc3f7'>Bright screens</span></b>   <span foreground='#a8b0c0'>dimmed as they fill with white; "
+             "dark ones left alone. One display's own: %s and %s</span>", kt(K_DIMMER), kt(K_BRIGHTER));
+    p_text(t, 19, 28, y, 0);
+    float quarter = ((float)panel_w - 56 - 3 * 12) / DIM_LEVELS;
+    for (int k = 0; k < DIM_LEVELS; k++) {
+        if (k) snprintf(t, sizeof t, "%s   <span foreground='%s'>white at %.0f%%</span>", k == 1 ? "Gentle" : k == 2 ? "Medium" : "Strong",
+                        k == dim_level ? "#e8f4ff" : "#a8b0c0", DIM_WHITE[k] * 100);
+        else snprintf(t, sizeof t, "Not dimmed");
+        p_button(t, 28 + (float)k * (quarter + 12), y + 36, quarter, 44, HIT(H_DIM, k), k == dim_level);
+    }
     p_text("<span foreground='#a8b0c0'>A window's display closes with its app (an app asking to save goes to your monitor instead). "
            "Kept in ~/.config/xreal-desk/settings.</span>",
            16, 28, (float)panel_h - 62, panel_w - 56);
@@ -3160,6 +3543,11 @@ void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *stat
     quad_prog = program(QUAD_VERTEX, QUAD_FRAGMENT);
     u_mvp = glGetUniformLocation(quad_prog, "mvp"), u_mode = glGetUniformLocation(quad_prog, "mode");
     u_bgr = glGetUniformLocation(quad_prog, "bgr"), u_tint = glGetUniformLocation(quad_prog, "tint");
+    win_prog = program(QUAD_VERTEX, WINDOW_FRAGMENT);
+    u_win_mvp = glGetUniformLocation(win_prog, "mvp"), u_win_bgr = glGetUniformLocation(win_prog, "bgr");
+    u_win_tint = glGetUniformLocation(win_prog, "tint"), u_win_sharpen = glGetUniformLocation(win_prog, "sharpen");
+    glUseProgram(win_prog);
+    glUniform1i(glGetUniformLocation(win_prog, "tex"), 0);
     glUseProgram(quad_prog);
     glUniform1i(glGetUniformLocation(quad_prog, "tex"), 0);
     glGenVertexArrays(1, &vao);
@@ -3179,6 +3567,7 @@ void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *stat
     load_layout();
     // Offscreen tests leave the glasses to the desk; in host render their picture size isn't used.
     if (!getenv("XDESK_TEST") && !host_render) glasses_start();
+    handview_init(testing ? 0 : 47996); // the hand mouse's hand, which a test leaves to the running desk
     if (hypr_init() == 0) {
         if (!testing) displays_start(); // it takes back XDESK-n outputs: a running desk's, in a test
         pthread_t t;
@@ -3280,17 +3669,142 @@ static void draw_slider(const float *screen, float x, float y) {
     draw_quad(screen, q, 1, ACCENT, 0);
 }
 
+// ---- the hand mouse's hand (handview.h) ----
+
+#define HAND_FRESH_NS 250000000ull     // an older hand has moved on: not drawn where it was
+#define HAND_SHOWN_NS 3000000000ull    // the line at the bottom stays this long after the hand mouse's last word
+#define HAND_LEGEND_NS 12000000000ull  // and the gestures over it, from when it starts
+#define HAND_CLICK_NS 400000000ull     // "Click" said this long after a press let go
+
+static const int HAND_BONES[][2] = {{0, 1},   {1, 2},   {2, 3},   {3, 4},   {0, 5},   {5, 6},   {6, 7},   {7, 8},
+                                    {0, 9},   {9, 10},  {10, 11}, {11, 12}, {0, 13},  {13, 14}, {14, 15}, {15, 16},
+                                    {0, 17},  {17, 18}, {18, 19}, {19, 20}, {5, 9},   {9, 13},  {13, 17}};
+// By the gesture (HAND_*): none, pointing, left button, right button, scrolling, too low.
+static const float HAND_COLOURS[][4] = {{0.6f, 0.6f, 0.65f, 0.6f}, {0.8f, 0.92f, 1, 0.9f}, {0.35f, 1, 0.5f, 1},
+                                        {1, 0.68f, 0.25f, 1},      {0.72f, 0.58f, 1, 1},   {0.55f, 0.57f, 0.62f, 0.45f}};
+static const char *HAND_HEX[] = {"#9aa0aa", "#cce9ff", "#5aff80", "#ffad40", "#b894ff", "#8c919e"};
+
+/** A line [width] px wide from [x0], [y0] to [x1], [y1] (screen pixels). */
+static void draw_line_px(const float *screen, float x0, float y0, float x1, float y1, float width, const float *tint) {
+    float dx = x1 - x0, dy = y1 - y0, l = sqrtf(dx * dx + dy * dy);
+    if (l < 0.5f) return;
+    float nx = -dy / l * width / 2, ny = dx / l * width / 2;
+    float q[4][3] = {{x0 + nx, y0 + ny, 0}, {x1 + nx, y1 + ny, 0}, {x0 - nx, y0 - ny, 0}, {x1 - nx, y1 - ny, 0}};
+    draw_quad(screen, q, 6, tint, 0);
+}
+
+static void draw_disc_px(const float *screen, float x, float y, float r, const float *tint) {
+    float q[4][3];
+    pixel_corners(x - r, y - r, 2 * r, 2 * r, q);
+    draw_quad(screen, q, 5, tint, 0);
+}
+
+/** What the hand mouse makes of the hand: its joints over the real hand, coloured by the gesture; the
+ * thumb's lines to the index and middle fingertips, lighting up as a pinch nears; the gesture's name
+ * by the wrist; and at [left], [bottom], the gesture in words wherever the hand is (the camera sees
+ * much more than the picture shows), with the gestures listed for the first seconds. */
+static void draw_hand(const float *screen, int ready, float left, float bottom) {
+    static uint64_t since, click_until;
+    static int was_state, was_held;
+    static const char *click;
+    uint64_t t = now_ns();
+    const HandView *hv = handview_latest(t, HAND_SHOWN_NS);
+    if (!hv) {
+        since = 0, was_state = HAND_NONE;
+        return;
+    }
+    if (!since) since = t;
+    int st = hv->state < HAND_OFF ? hv->state : HAND_NONE, held = (hv->flags & HAND_PRESS_HELD) != 0;
+    // A press let go before the hand moved was a click.
+    if (st != was_state && (was_state == HAND_LEFT || was_state == HAND_RIGHT) && was_held)
+        click = was_state == HAND_LEFT ? "Click" : "Right click", click_until = t + HAND_CLICK_NS;
+    was_state = st, was_held = held;
+    const char *what = st == HAND_POINT    ? "Pointing"
+                       : st == HAND_LEFT   ? (held ? "Pressed: let go to click, move to drag" : "Dragging")
+                       : st == HAND_RIGHT  ? "Right click"
+                       : st == HAND_SCROLL ? "Scrolling: move the hand up and down"
+                       : st == HAND_LOW    ? "Hand low: ignored"
+                                           : "No hand seen";
+    if (st == HAND_POINT && t < click_until) what = click;
+
+    int fresh = ready && (hv->flags & HAND_SEEN) && (hv->flags & HAND_IN_WORLD) && t - hv->at < HAND_FRESH_NS, in_view = 0;
+    float px[21][2];
+    int ahead[21] = {0};
+    for (int k = 0; fresh && k < 21; k++) {
+        ahead[k] = project_ahead(hv->joints[k], &px[k][0], &px[k][1]);
+        in_view |= ahead[k] && px[k][0] >= 0 && px[k][0] < view_w && px[k][1] >= 0 && px[k][1] < view_h;
+    }
+    if (in_view) {
+        // Dark under the lines first: over a bright window, it's what makes them stand out.
+        const float *c = HAND_COLOURS[st], SHADE[4] = {0, 0, 0, 0.55f};
+        float bone[4] = {c[0], c[1], c[2], c[3] * 0.85f};
+        for (int pass = 0; pass < 2; pass++) {
+            for (size_t b = 0; b < sizeof HAND_BONES / sizeof *HAND_BONES; b++) {
+                int i = HAND_BONES[b][0], j = HAND_BONES[b][1];
+                if (ahead[i] && ahead[j]) draw_line_px(screen, px[i][0], px[i][1], px[j][0], px[j][1], pass ? 6 : 11, pass ? bone : SHADE);
+            }
+            for (int k = 0; !pass && k < 21; k++)
+                if (ahead[k]) draw_disc_px(screen, px[k][0], px[k][1], k && k % 4 == 0 ? 10 : 8, SHADE);
+        }
+        for (int m = 0; m < 2; m++) {
+            int tip = m ? 12 : 8, pressed = st == (m ? HAND_RIGHT : HAND_LEFT);
+            float pinch = m ? hv->pinch_m : hv->pinch_i, far = hv->pinch_off * 1.75f;
+            float near = pressed ? 1 : clampf((far - pinch) / fmaxf(far - hv->pinch_on, 1e-3f), 0, 1);
+            if (near <= 0 || !ahead[4] || !ahead[tip]) continue;
+            const float *pc = HAND_COLOURS[m ? HAND_RIGHT : HAND_LEFT];
+            float lc[4] = {pc[0], pc[1], pc[2], 0.25f + 0.75f * near};
+            draw_line_px(screen, px[4][0], px[4][1], px[tip][0], px[tip][1], pressed ? 5 : 3, lc);
+            if (pressed) draw_disc_px(screen, (px[4][0] + px[tip][0]) / 2, (px[4][1] + px[tip][1]) / 2, 13, lc);
+        }
+        for (int k = 0; k < 21; k++)
+            if (ahead[k]) draw_disc_px(screen, px[k][0], px[k][1], k && k % 4 == 0 ? 7 : 5, c);
+        // The gesture's name beside the wrist, away from the thumb.
+        if (ahead[0]) {
+            char markup[160];
+            snprintf(markup, sizeof markup, "<span foreground='%s'><b>%s</b></span>", HAND_HEX[st], what);
+            const Label *l = label(markup, 20, 0);
+            int thumb_left = !ahead[4] || px[4][0] < px[0][0];
+            float x = thumb_left ? px[0][0] + 28 : px[0][0] - 28 - (float)(l ? l->w : 0);
+            if (l) draw_label_px(screen, l, x, fminf(px[0][1] - (float)l->h / 2, bottom - 2.5f * (float)l->h), 0.95f);
+        }
+    }
+
+    char markup[400];
+    const char *where = st == HAND_NONE                     ? ""
+                        : !(hv->flags & HAND_IN_WORLD)      ? "   <span foreground='#a8b0c0'>no head poses from the desk: it isn't drawn</span>"
+                        : fresh && !in_view && st != HAND_LOW ? "   <span foreground='#a8b0c0'>outside the picture</span>"
+                                                              : "";
+    snprintf(markup, sizeof markup, "<span foreground='%s'>● <b>%s</b></span>%s%s", HAND_HEX[st], what, where,
+             hv->flags & HAND_DRY_RUN ? "   <span foreground='#a8b0c0'>(dry run: the mouse isn't moved)</span>" : "");
+    const Label *l = label(markup, 22, 0);
+    if (!l) return;
+    draw_label_px(screen, l, left, bottom - (float)l->h, 0.95f);
+    if (t - since < HAND_LEGEND_NS) {
+        const Label *g = label("<span foreground='#a8b0c0'>Hand mouse: move the hand to move the cursor · pinch thumb and index to click, hold "
+                               "the pinch and move to drag\nthumb and middle: right click · index and middle up together, the others "
+                               "curled: scroll · drop the hand and raise it: lift the mouse</span>",
+                               17, 0);
+        if (g) draw_label_px(screen, g, left, bottom - (float)l->h - (float)g->h - 6, 0.9f);
+    }
+}
+
+void app_pad(int px) { lens_pad = px > 0 ? px : 0; }
+
 void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
     memcpy(head, rot, sizeof head);
     view_w = w, view_h = h;
     float tx = app_tan_x(), ty = tx * (float)h / (float)w;
     if (panel_kind && mode == ARRANGE) panel_render();
-    glViewport(0, 0, w, h);
+    // With a margin for the lens pass the frustum reaches as far past the picture's edges; [screen]
+    // still counts the picture's own pixels.
+    int fw = w + 2 * lens_pad, fh = h + 2 * lens_pad;
+    float ftx = tx * (float)fw / (float)w, fty = ty * (float)fh / (float)h;
+    glViewport(0, 0, fw, fh);
     glDisable(GL_BLEND);
     glUseProgram(sky_prog);
     glBindVertexArray(vao);
     glUniformMatrix3fv(u_sky_rot, 1, GL_TRUE, rot);
-    glUniform2f(u_sky_tan, tx, ty);
+    glUniform2f(u_sky_tan, ftx, fty);
     glUniform1f(u_sky_grid, (float)grid);
     glUniform1f(u_sky_home, home);
     glUniform1i(u_sky_phase, phase);
@@ -3303,13 +3817,26 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
                       rot[1], rot[4], rot[7], -(rot[1] * eye[0] + rot[4] * eye[1] + rot[7] * eye[2]),
                       rot[2], rot[5], rot[8], -(rot[2] * eye[0] + rot[5] * eye[1] + rot[8] * eye[2]),
                       0, 0, 0, 1};
-    float proj[16] = {1 / tx, 0, 0, 0, 0, 1 / ty, 0, 0, 0, 0, -(f + n) / (f - n), -2 * f * n / (f - n), 0, 0, -1, 0};
-    float world[16], screen[16] = {2.0f / (float)w, 0, 0, -1, 0, -2.0f / (float)h, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1};
+    float proj[16] = {1 / ftx, 0, 0, 0, 0, 1 / fty, 0, 0, 0, 0, -(f + n) / (f - n), -2 * f * n / (f - n), 0, 0, -1, 0};
+    float world[16], screen[16] = {2.0f / (float)fw, 0, 0, -1 + 2.0f * (float)lens_pad / (float)fw, 0, -2.0f / (float)fh, 0, 1 - 2.0f * (float)lens_pad / (float)fh,
+                                   0, 0, 1, 0, 0, 0, 0, 1};
     mat_mul(proj, view, world);
     glUseProgram(quad_prog);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glActiveTexture(GL_TEXTURE0);
+
+    // The dimming follows each picture's light: down quickly as it brightens, up slowly as it darkens.
+    static uint64_t last_frame;
+    uint64_t t_now = now_ns();
+    float dt = last_frame ? fminf(0.25f, (float)(t_now - last_frame) * 1e-9f) : 0;
+    last_frame = t_now;
+    for (int i = 0; i < item_count; i++) {
+        Item *it = &items[i];
+        float target = dim_target(it);
+        if (it->dim <= 0) it->dim = target;
+        else it->dim += (target - it->dim) * (1 - expf(-dt / (target < it->dim ? DIM_DOWN_S : DIM_UP_S)));
+    }
 
     // Farthest first, so nearer items cover them.
     int order[MAX_ITEMS];
@@ -3332,8 +3859,8 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             draw_blank(world, it, "Empty", "<span foreground='#9aa0aa'>put the cursor here and open an app</span>");
             if (mode == USE && desk_item == i) cursor_on_blank = i;
         } else if (it->tex) {
-            glBindTexture(GL_TEXTURE_2D, it->tex);
-            draw_surface(world, it, 0, 0, NULL, (float)it->bgr);
+            float g = gain_of(it), tint[4] = {g, g, g, 1};
+            draw_picture(world, it, tint, fw, fh);
         } else if (it->kind == VIRTUAL) {
             draw_blank(world, it, "Virtual monitor", "<span foreground='#9aa0aa'>opening…</span>");
         } else {
@@ -3474,7 +4001,7 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
     }
     if (!ready) {
         glUseProgram(sky_prog);
-        glUniform2f(u_sky_tan, tx, ty);
+        glUniform2f(u_sky_tan, ftx, fty);
         glUniform1i(u_sky_layer, 1);
         glUniform1i(u_sky_phase, phase);
         glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -3505,6 +4032,7 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
         const Label *l = label(toast_text, 26, 0);
         if (l) draw_label_px(screen, l, (float)w / 2 - (float)l->w / 2, bottom - (float)l->h, 1);
     }
+    draw_hand(screen, ready, left, bottom);
     glDisable(GL_BLEND);
 }
 

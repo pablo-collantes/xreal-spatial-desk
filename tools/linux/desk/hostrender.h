@@ -23,3 +23,7 @@ void hr_init(void);
 void hr_draw_record(const float q[4], float tan_x, float tan_y, uint64_t pose_ns, int named, int w, int h);
 /** Poses sent and not sent since the last call. */
 void hr_stats(unsigned long *sent, unsigned long *failed);
+/** The record's warp plane between far away (from the start: the warp turns the picture and nothing
+ * else, as XREAL's SDK has it) and 1.6 m ahead (the old way, to compare); its new distance, m. The
+ * thread that draws the records. */
+float hr_plane_toggle(void);

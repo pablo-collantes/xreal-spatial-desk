@@ -145,7 +145,9 @@ The record is a small protobuf, written as black and white pixels:
     - the pose the frame was drawn from: rotation as x y z w, OpenGL axes (x right, y up, looking
       down −z);
     - the field of view as signed tangents, with **left < 0 < right** and **bottom < 0 < top**;
-    - a plane point and normal (a flat window 1.6 m ahead).
+    - a plane point and normal: the plane the warp holds still. xdesk sends it 100 km ahead, as
+      XREAL's SDK does, so the warp only turns the picture (it sent 1.6 m until 2026-12-04; see
+      "Still open").
   - 9, a frame counter.
 
 The glasses skip the record's two rows themselves.
@@ -523,6 +525,105 @@ How:
     the same way.
   - Fix: up to 32 outputs and 128 windows. Checked against a fake Hyprland socket listing ten outputs.
 
+### 10. Each display's own brightness; bright screens dimmed (`desk/app.c`, `desk/keys.c`)
+
+White is hard on the eyes in the glasses; dark pictures aren't.
+
+- **Each item has a brightness**, 20% to 100% in steps of 10. It multiplies the item's pixel values.
+  - **Alt+Shift+-** and **Alt+Shift+=** (`brightness-`, `brightness+`): from any window, for what the
+    cursor is on. The toast says the brightness and, if the dimming below is also at work, what it
+    comes to.
+  - **Right click → Brightness ›:** a page of 100% to 20%. It stays open to try the next.
+  - Kept as the last number of the item's layout line. Older layouts load at 100%.
+- **Bright screens dimmed** (settings: not dimmed, gentle, medium, strong; medium by default;
+  `dim-bright` in the settings file).
+  - Each picture's mean light is measured as it comes in: about 16 000 of its pixels, made linear
+    (value^2.2), weighted as the eye weights red, green and blue.
+  - A display may give off at most as much light, on average, as a white one shown at 80%, 65% or
+    50%. A darker picture is left alone; a brighter one is scaled down to that. So a dark-mode
+    editor is untouched, a white page is shown at 65% (medium), and a half-white one at 89%.
+  - The dimming follows a brighter picture with a 20 ms time constant (most of the way in 3 frames
+    at 90 Hz), and a darker one with 0.6 s, so scrolling doesn't flicker. An item's first picture is
+    dimmed from its first frame.
+  - The item's own brightness goes on top, so each step of it is seen.
+- **Checked offscreen** (XDESK_TEST, `app.c` included in a test that feeds the item made-up pictures):
+  - Mean light: white 1, black 0, half white 0.5; red and blue told apart in both byte orders.
+  - A white picture is 166 (65% of 255) from its first frame. Grey 40 after white rises from 26 to
+    39 over 150 frames. White after grey is back to 166 within 15 frames.
+  - Alt+Shift+- three times: 70%, white drawn at 116 (70% × 65%). It stops at 20%.
+  - The menu's 90% row: 149, page still open. Dimming off: 228, rising to 230.
+  - The layout line ends in `0.90` and reads back as 0.90; the settings file says `dim-bright off`.
+- **Not checked yet:** in the glasses; whether medium is the right default.
+
+### 11. Sharper windows: XRealDesk's filter (`desk/app.c`)
+
+In the current layout, windows are drawn at 1.1 to 3.1 window pixels per glasses pixel. That is where
+trilinear, as xdesk had it (mipmaps, one sample a pixel), blurs most.
+
+- **Alt+Shift+F** (`filter`): from any window, the next way of sampling every window and monitor. A
+  toast names it. Kept in the settings file (`window-filter`).
+  - **trilinear:** as before.
+  - **sharp** (the default): XRealDesk's filter (MIT; `external/XRealDesk`, `RendererShaders.swift`).
+    Each pixel picks by its footprint: the window pixels it covers.
+    - Under 1.2: Catmull-Rom bicubic, eased to bilinear from 0.9.
+    - Up to 3.2: a Catmull-Rom shrink 0.75 × the footprint wide, clamped to the pixels it covers, so
+      there are no halos.
+    - Past 3.2: the mipmaps, as before.
+  - **sharp+:** sharp, then an unsharp mask one glasses pixel wide, at XRealDesk's default 35%,
+    clamped to its four neighbours. It is meant to make up for the X1's second resample.
+  - A program of its own (`WINDOW_FRAGMENT`). Text, panels and the cursor keep the old one.
+- **One change from XRealDesk:** its shrink always reads 6 × 6 pixels, so its width stops growing at
+  a footprint of 2.
+  - From 2 to 3.2 it aliased: strokes broke, and small text came out 4 to 5 dB further from the
+    reference than trilinear.
+  - Here it reads 10 × 10 past 2, so the width keeps to 0.75 × the footprint up to 3.2.
+- **Mipmaps only where they're used.** They were made for every new picture of every window.
+  - Now they're made only for a picture drawn small enough to use them: past 0.75 window pixels a
+    glasses pixel with trilinear, past 2.8 with sharp (which uses them from 3.2).
+  - The footprint is estimated from 9 points on the item.
+  - A picture drawn through its mipmaps last frame gets them as it comes in. One that has just
+    become that small gets them as it's drawn. Made mid-frame, they cost about 0.4 ms more each.
+- **Measured offscreen** (XDESK_TEST, `app.c` included in a test, Radeon 8060S):
+  - The pictures: a made-up screenshot of 13 to 16 px text (a dark terminal and a white document),
+    and a zone plate. Each was drawn square on at an exact footprint, at three sub-pixel offsets.
+  - The reference: the same picture shrunk onto the same pixels with Lanczos.
+  - Sharpness: mean gradient over the reference's (1 = as sharp).
+
+  | Footprint | trilinear: PSNR, sharpness | sharp | sharp+ | XRealDesk's 6 × 6 |
+  |---|---|---|---|---|
+  | 1.0 | 26.9 dB, 0.70 | 30.5 dB, 0.81 | 30.2 dB, 0.84 | (same as sharp) |
+  | 1.5 | 23.7 dB, 0.60 | 27.7 dB, 0.96 | 25.4 dB, 1.01 | (same) |
+  | 2.0 | 24.3 dB, 0.64 | 26.8 dB, 1.03 | 23.9 dB, 1.14 | (same) |
+  | 2.5 | 26.4 dB, 0.75 | 26.6 dB, 1.03 | 23.7 dB, 1.18 | 22.5 dB, 1.16 |
+  | 3.0 | 26.1 dB, 0.63 | 27.8 dB, 1.02 | 24.6 dB, 1.18 | 21.0 dB, 1.22 |
+
+  - **After the X1's resample** (modelled as a bilinear shift by part of a pixel), against Lanczos
+    straight onto the final pixels:
+    - sharp is 1.0 to 2.6 dB closer than trilinear at every footprint.
+    - sharp+ is 0.4 dB closer than sharp at 1.0, the same at 1.5, and 0.4 to 0.5 dB further from 2
+      on. It is also the sharpest: 0.63 to 0.78 of the reference's gradient, against 0.60 to 0.72
+      for sharp and 0.45 to 0.56 for trilinear.
+  - **Zone plate:**
+    - sharp keeps 84% to 97% of the contrast at half to 0.7 of the glasses' Nyquist. Trilinear
+      keeps 58% to 72%.
+    - sharp lets more through past Nyquist: 19 to 36 levels RMS of aliasing, against trilinear's 11
+      to 21 (XRealDesk's 6 × 6: 31 to 48). That's the price of its sharpness, and may show as
+      shimmer on fine patterns.
+  - **Mipmaps made only when used draw exactly what mipmaps for every picture drew**, every byte:
+    - from 0.6 to 5 window pixels a glasses pixel, with both filters;
+    - and a picture drawn big, then small, with no new picture in between.
+  - **The footprint estimate** matched the shader's own within 0.05: flat, off to the side, turned
+    40° and 70°, tilted, rolled, curved.
+  - **GPU time** to draw four windows filling a 1920 × 1200 frame:
+    - trilinear: 0.07 to 0.10 ms.
+    - sharp: 0.10 ms at a footprint of 1.1, 0.23 at 1.5, 0.35 at 2, 0.73 at 2.5, 0.80 at 3.
+    - sharp+: 0.02 to 0.05 ms more than sharp.
+    - XRealDesk's 6 × 6: 0.36 at 2.5, 0.46 at 3.
+  - **Mipmaps** cost 0.06 ms (a 0.7 Mpx picture) to 0.1 ms (5 Mpx) per new picture. sharp skips
+    them below 2.8, so four windows with new frames every frame save 0.1 to 0.3 ms a frame.
+- **Not checked yet:** in the glasses; whether sharp+ beats sharp through the X1; text shimmer while
+  the head moves (the test held each offset still).
+
 ## Starts that didn't hold
 
 Three `desk.py --lsr` starts in a row (21:09, 21:10, 21:11) never entered host render. Scene mode 1
@@ -551,6 +652,21 @@ Alt+Shift+X and start again.
   follows the factory's temperature table (section 8); both work in the glasses. Not measured yet:
   how far the room moves over an hour, whether the magnetometer's offset changes with the display's
   brightness, and whether the IMU record's temperature is the one the table was made with.
+- **Fixed 2026-12-04: things held still swayed as the head turned (seen 2026-12-01).** The Mac port of the desk
+  (`conner-replogle/xreal-spaces`, read into `external/xreal-spaces/`) hit the same sway and fixed
+  it in the record, not with a lens pass: the warp's plane went from 1.6 m to 100 km ahead, as XREAL's
+  SDK sends it (its commit 2ad022f, "fixed it a lot" in the glasses). Its reading: with a plane
+  1.6 m ahead the glasses also shift each eye's half for that depth, and a picture drawn once from
+  between the eyes doesn't match the shift, so screens folded toward the wearer as the head moved. At
+  100 km the warp only turns the picture. xdesk does the same from 2026-12-04; Alt+Shift+D
+  (`plane`) switches back to 1.6 m to compare. The rest of the port's method xdesk already had: the
+  picture's angle from the factory focal length, and the head axes from the displays' factory
+  rotation. **Confirmed in the glasses (1S, 2026-12-04): "There's no sway at all."** The record is
+  checked byte for byte against the port's golden fixture at both distances.
+  - The lens pass (`desk/lens.c`) is still there and off from the start (`--lens-on 1`, Alt+Shift+L;
+    Alt+Shift+, and Alt+Shift+. change its strength a quarter at a time). An offscreen test put every
+    line where the factory grid says, within 0.1 px, but it was never checked in the glasses. The Mac
+    port has no lens pass of its own.
 - **Slight distortion when shaking the head fast.** It is not missing poses: `pose_error` comes
   only in the first moment. More likely each 32-line block is warped to its own moment, as designed,
   and the IMU's extrapolation strains in a fast shake.
@@ -560,7 +676,7 @@ Alt+Shift+X and start again.
   2. the X1 warps the frame again, at a sub-pixel offset that changes with every small movement.
 
   The tablet's own mode shows its pixels as sent. One run without `--lsr` would show which step
-  causes it.
+  causes it. Step 1 is now sharper by default, with Alt+Shift+F to compare (section 11).
 - **`fps:60_90` after the glasses come off and back on:** host render comes back by itself, but the
   panel then runs at 90 Hz from a 60 Hz input. It has looked fine so far.
 - **`--lsr` with `--6dof` (the Eye's position, through xvio) is untested.** xdesk draws the eyes'
@@ -593,6 +709,8 @@ Learned the hard way, or read from the firmware as dangerous.
 | `tools/linux/desk/keys.c`, `.h` | every action's keys: defaults, yours, the ones desk.py binds |
 | `tools/linux/desk/displays.c`, `.h` | displays as headless outputs: a window's, an empty one, a virtual monitor; the bar kept under fullscreen |
 | `tools/linux/desk/apps.c`, `.h` | a saved layout's apps started from their desktop entries |
+| `tools/linux/desk/lens.c`, `.h` | the lens pass: each frame bent the opposite way to the optics, from the factory grid |
+| `tools/linux/desk/handview.c`, `.h` | the hand mouse's hand from UDP 47996, which app.c draws over the real one (`docs/research/notes-hand-tracking-fah.md` section 8) |
 | `tools/linux/desk/mag.c`, `.h` | the magnetometer: its offset and mounting learned from head turns; the yaw held |
 | `tools/linux/hostrender.py` | the control link, scene mode, LSR, the glasses' log, the watchdog |
 | `tools/linux/lsr/lsrcard.c`, `lsr.py` | the two-display test that proved the formats |

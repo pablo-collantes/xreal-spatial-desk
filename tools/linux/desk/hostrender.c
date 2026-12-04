@@ -31,8 +31,15 @@
 #define MAGIC 0x5AF48B7Bu
 #define MAGIC_LOW 0xB2DCF8E6u
 #define WARP_PLANE 2
-#define PLANE_M 1.6f // the warp's plane, as lsrcard sent it; with rotation only it changes nothing
+// The warp's plane, m ahead. XREAL's SDK sends 100 km: the warp turns the picture and nothing else.
+// At 1.6 m (as lsrcard sent it) the glasses also shift each eye's half for a plane that near, which a
+// picture drawn once from between the eyes doesn't match: screens folded toward the wearer as the
+// head moved. Found by xreal-spaces, the desk's Mac port (2026-12-01), where 100 km "fixed it a lot".
+#define PLANE_FAR 100000.0f
+#define PLANE_NEAR 1.6f
 #define FED_NS 100000000ull
+
+static float plane_m = PLANE_FAR;
 
 static uint64_t now_ns(void) {
     struct timespec t;
@@ -200,6 +207,11 @@ void hr_stats(unsigned long *s, unsigned long *f) {
     *f = atomic_exchange(&failed, 0);
 }
 
+float hr_plane_toggle(void) {
+    plane_m = plane_m == PLANE_FAR ? PLANE_NEAR : PLANE_FAR;
+    return plane_m;
+}
+
 // ---- the record: protobuf, then a pixel code ----
 
 /*
@@ -212,7 +224,7 @@ static int payload(const float q[4], float tan_x, float tan_y, uint64_t pose_ns,
     rotation(&rot, q);
     pmessage(&pose, 1, &empty), pmessage(&pose, 2, &rot);
     pfloat(&fov, 1, -tan_x), pfloat(&fov, 2, tan_x), pfloat(&fov, 3, tan_y), pfloat(&fov, 4, -tan_y);
-    pfloat(&point, 3, -PLANE_M);
+    pfloat(&point, 3, -plane_m);
     pfloat(&normal, 3, 1.0f);
     pvarint(&body, 3, WARP_PLANE), pvarint(&body, 7, pose_ns);
     // The GUID: the glasses hand it to the remote tracker, whose low part picks its consumer.
