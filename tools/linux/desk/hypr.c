@@ -127,7 +127,7 @@ int hypr_layers_up(HyprMonitor *m, int n) {
         free(buf);
         return -1;
     }
-    for (int i = 0; i < n; i++) m[i].layer_up = 0;
+    for (int i = 0; i < n; i++) m[i].layer_up = 0, m[i].edges_taken = 0;
     HyprMonitor *at = NULL;
     int level = 0;
     for (char *line = buf, *next; line && *line; line = next) {
@@ -140,23 +140,26 @@ int hypr_layers_up(HyprMonitor *m, int n) {
             for (int i = 0; i < n; i++)
                 if (!strcmp(m[i].name, name)) at = &m[i];
         } else if (sscanf(line, " Layer level %d", &level) == 1) {
-        } else if (at && level >= 2 && (ns = strstr(line, "namespace: "))) {
+        } else if (at && (ns = strstr(line, "namespace: "))) {
             char space[96];
+            const char *box = strstr(line, "xywh: ");
+            int x, y, w, h;
             snprintf(space, sizeof space, "%.*s", (int)strcspn(ns + 11, ","), ns + 11);
-            if (!always_there(space)) at->layer_up = 1;
+            if (level >= 2 && !always_there(space)) at->layer_up = 1;
+            if (box && sscanf(box + 6, "%d %d %d %d", &x, &y, &w, &h) == 4 && strcmp(space, "xdesk-edge")) {
+                if (w <= 2 && x == at->x) at->edges_taken |= 1;
+                if (w <= 2 && x + w == at->x + at->w) at->edges_taken |= 2;
+                if (h <= 2 && y == at->y) at->edges_taken |= 4;
+                if (h <= 2 && y + h == at->y + at->h) at->edges_taken |= 8;
+            }
         }
     }
     free(buf);
     return 0;
 }
 
-int hypr_windows(HyprWindow *out, int cap) {
-    enum { SIZE = 1 << 18 };
-    char *buf = malloc(SIZE);
-    if (request("clients", buf, SIZE) <= 0) {
-        free(buf);
-        return -1;
-    }
+/** The windows in a reply as "clients" gives them (in place). */
+static int parse_windows(char *buf, HyprWindow *out, int cap) {
     int n = -1;
     for (char *line = buf, *next; line && *line; line = next) {
         next = strchr(line, '\n');
@@ -181,6 +184,8 @@ int hypr_windows(HyprWindow *out, int cap) {
             sscanf(v, "%d,%d", &out[n].w, &out[n].h);
         } else if ((v = field(line, "workspace"))) {
             out[n].workspace = atoi(v);
+            const char *name = strchr(v, '(');
+            if (name) snprintf(out[n].ws_name, sizeof out[n].ws_name, "%.*s", (int)strcspn(name + 1, ")\n"), name + 1);
         } else if ((v = field(line, "monitor"))) {
             out[n].monitor = atoi(v);
         } else if ((v = field(line, "class"))) {
@@ -193,10 +198,29 @@ int hypr_windows(HyprWindow *out, int cap) {
             out[n].focus_history = atoi(v);
         } else if ((v = field(line, "stableID"))) {
             copy(out[n].stable, sizeof out[n].stable, v);
+        } else if ((v = field(line, "floating"))) {
+            out[n].floating = atoi(v);
         }
     }
-    free(buf);
     return n + 1;
+}
+
+int hypr_windows(HyprWindow *out, int cap) {
+    enum { SIZE = 1 << 18 };
+    char *buf = malloc(SIZE);
+    if (request("clients", buf, SIZE) <= 0) {
+        free(buf);
+        return -1;
+    }
+    int n = parse_windows(buf, out, cap);
+    free(buf);
+    return n;
+}
+
+int hypr_active(HyprWindow *out) {
+    char buf[4096];
+    if (request("activewindow", buf, sizeof buf) <= 0) return -1;
+    return parse_windows(buf, out, 1) == 1 ? 0 : -1;
 }
 
 int hypr_ask(const char *req) {

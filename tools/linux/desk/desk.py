@@ -51,8 +51,9 @@ panel (K while arranging) changes them, and xdesk writes the ones it has to
 $XDG_RUNTIME_DIR/xdesk.binds, which this binds, and binds again whenever it changes.
 
 A window in the space lives on a display of its own while the desk runs (a headless output named
-XDESK-n, see displays.c) and goes back to the monitors at exit; if xdesk died without putting them
-back, this does it after.
+XDESK-n, see displays.c); at exit it waits out of sight on a special workspace (special:xdesk...,
+not onto the monitors), for the next run to bring back; if xdesk died without doing that, this
+does it after.
 
 What the glasses were before is kept in <state>/before.json (the One's; before-1s.json for the 1S)
 until it has been put back: if the glasses are gone when the desk ends (asleep, unplugged), the next
@@ -250,23 +251,23 @@ class Binder:
 
 
 def take_back_displays(env):
-    """Windows left on xdesk's displays (XDESK-n: it died before putting them back) onto the first
-    monitor, and the displays removed."""
+    """Windows left on xdesk's displays (XDESK-n: it died before parking them) out of sight on
+    special:xdesk, as xdesk leaves them, for the next run to find (not onto the monitors), and the
+    displays removed."""
     monitors = json.loads(subprocess.check_output(["hyprctl", "monitors", "-j"], env=env))
     ours = [m for m in monitors if m["name"].startswith("XDESK-")]
     if not ours:
         return
-    home = next((m["activeWorkspace"]["id"] for m in monitors if not m["name"].startswith("XDESK-") and "XREAL" not in m.get("description", "")), 1)
     ids = {m["id"] for m in ours}
     for c in json.loads(subprocess.check_output(["hyprctl", "clients", "-j"], env=env)):
         if c.get("monitor") in ids:
             a = c["address"]
             for lua in (f'hl.dsp.window.fullscreen_state({{ internal = 0, client = 0, window = "address:{a}" }})',
-                        f'hl.dsp.window.move({{ window = "address:{a}", workspace = {home}, silent = true }})'):
+                        f'hl.dsp.window.move({{ window = "address:{a}", workspace = "special:xdesk", silent = true }})'):
                 subprocess.run(["hyprctl", "dispatch", lua], env=env, capture_output=True)
     for m in ours:
         subprocess.run(["hyprctl", "output", "remove", m["name"]], env=env, capture_output=True)
-    print(f"took back {len(ours)} display(s) xdesk left: their windows are on workspace {home}")
+    print(f"took back {len(ours)} display(s) xdesk left: their windows wait out of sight on special:xdesk for the next run")
 
 
 def tell_xdesk(cmd):

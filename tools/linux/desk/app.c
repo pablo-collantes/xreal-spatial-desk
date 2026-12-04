@@ -5,12 +5,24 @@
 // same place, shape and scale, for the next app opened with the cursor on it to fill (its monitor is
 // focused while the cursor is there, so Hyprland opens new windows on it). A virtual monitor is a
 // display with a desktop of its own: windows open and tile on it as on any monitor. The mouse works
-// two ways:
+// two ways, and a third between them:
 //
 //   use (always, but while arranging): the real cursor is on a real monitor or a window's display
-//          and works as it always does; the item shows it. At an item's edge it goes on to the
-//          next item that way, across the gap between them, or onto whatever nearer item is drawn
-//          over where it is. Nothing to click to get in or out.
+//          and works as it always does; the item shows it, or whatever nearer item is drawn over
+//          where it is. At an item's edge it goes on to the next item that way, across the gap
+//          between them (with the metaspace, only a window being dragged does: see below).
+//   the space (the metaspace; the settings' "Off an item's edge", on from the start): pushed on
+//          past an item's edge (edges.h sees the push where Hyprland stops the cursor), the cursor
+//          goes into the space, as far as the push took it and as fast as it went on the item:
+//          arranging, by the mouse alone, and the way from one item to another. Under each item
+//          near it a bar moves it (Shift: freely; else it stands upright on the wall, snapped to
+//          its neighbours: snap_move), its corners size it, the dot by the bar opens its menu
+//          (where its bar can be made to turn and tilt it instead), the wheel over them brings it
+//          nearer; a drag across empty space draws a new empty display, Alt+M makes a virtual
+//          monitor, Alt+A an empty display. Onto an item and it's in use there again; a key typed
+//          goes back where the cursor left (Alt+Q: arranging, with its keys). A window dragged
+//          (Hyprland's move) is taken across to the next item, or held against an edge with
+//          nothing beyond, gets an empty display made for it there (drag_out).
 //   arrange (Alt+Q, again or Esc to go back): the cursor is xdesk's own and lives in the world (the
 //          real one is locked under xdesk's window on the glasses' output). Drag an item to move it,
 //          drag a corner to size it (and a side, once its shape is free); right click for its
@@ -37,9 +49,12 @@
 // dimmed, a dark one left alone); kept in <config>/xreal-desk/settings.
 //
 // Every item sits on a sphere around the head, facing it: a direction (yaw right of ahead, pitch
-// above the horizon, degrees), a distance and a width (metres, along the curve if it's curved:
-// then it bends around the eye, every column as far away), then turned, tilted and rolled about its
-// own centre, if it has been (degrees from facing the viewer). The glasses show one picture to both
+// above the horizon, degrees), a distance and a width (metres, along the curve if it's curved: then
+// it bends round the line straight up through the eyes, as everything curved does, so a row of them
+// is one cylinder, or tilted one cone, however wide each), then turned, tilted and rolled about its
+// own centre, if it has been (degrees from facing the viewer; curved, only tilted). Moved and
+// snapped, it goes onto its row's curve, or starts a row over or under one, facing the eyes
+// (snap_move); a row tilts as one (tilt_row). New ones are curved. The glasses show one picture to both
 // eyes, so a nearer item doesn't look nearer to the eyes, only bigger. The layout is kept in
 // <state>/layout, with the glasses' picture size and distance for the desk, and each window's
 // shape and scale: the next run puts the windows it finds back where they were (one not found in
@@ -65,6 +80,7 @@
 #include "apps.h"
 #include "capture.h"
 #include "displays.h"
+#include "edges.h"
 #include "glasses.h"
 #include "handview.h"
 #include "hypr.h"
@@ -90,6 +106,7 @@
 #define MISSING_NS 3000000000ull
 #define RESTORE_NS 15000000000ull // after the start, windows from the layout are looked for this long
 #define LAUNCH_NS 30000000000ull  // and after a saved layout is opened, while their apps start
+#define UNPARK_AFTER_NS 2000000000ull // and then a little later, what's still out of sight onto the monitors
 #define LAYOUT_POLL_NS 250000000ull
 #define CURSOR_POLL_US 8000
 #define WARP_DELAY_NS 20000000ull
@@ -110,6 +127,19 @@
 #define BRIGHTNESS_STEP 0.1f
 #define DIM_DOWN_S 0.02f      // the dimming follows a brighter picture this quickly (time constant)
 #define DIM_UP_S 0.6f         // and a darker one this slowly, so scrolling doesn't flicker
+// The metaspace (the settings' "Off an edge"): pushed this far on past an item's edge with nothing
+// next to it, the cursor goes into the space; pushes further apart than PUSH_RESET_NS don't add up.
+#define PUSH_PIXELS 40.0f
+#define PUSH_RESET_NS 500000000ull
+#define DRAG_OUT_NS 450000000ull // a window dragged against an edge with nothing that way this long: a display for it there
+#define BACK_DEGREES 0.4f     // in the space, this far onto an item and the cursor is in use there again
+#define OUT_DEGREES 1.2f      // and coming off one, it starts as far past the edge as the push took it, to this
+#define SNAP_DEGREES 1.2f     // a moved item's edges and middle snap to another's this near
+#define SNAP_GAP 0.8f         // side by side, snapped this far apart (a neighbour)
+#define SNAP_GAP_BELOW 2.2f   // one under another: room for the upper one's bar
+#define BAR_GAP 0.9f          // an item's bar (it moves the item): this far under its bottom edge,
+#define BAR_TALL 0.55f        // this tall, a fifth of the item wide (4 to 12 degrees)
+#define DOT_DEGREES 1.1f      // and right of it the dot that opens its menu, this wide
 #define DEG 57.29578f
 
 static const float ACCENT[4] = {79 / 255.0f, 195 / 255.0f, 247 / 255.0f, 1};
@@ -204,7 +234,8 @@ typedef struct {
     float sent_scale;
     uint64_t mismatch_since, opened_at, unfilled_since, away_since;
     int fill_tries;        // times its window was made fullscreen again since its display opened
-    int jump_in;           // the cursor onto it once it's open
+    int jump_in;           // the cursor onto it once it's open (2: only if a window is still being dragged)
+    float jump_u, jump_v;  // where on it
     // Live.
     Capture *cap;
     GLuint tex;
@@ -220,6 +251,7 @@ typedef struct {
     char name[128];        // the monitor's model, or the window's title
     uint64_t missing_since;
     float shape;           // width over height while a drag changes it, else 0
+    float bar_alpha;       // how much of its bar is shown now (it fades in and out)
 } Item;
 
 static Item items[MAX_ITEMS];
@@ -239,6 +271,8 @@ typedef struct {
     float scale;
 } Shape;
 static int place_at_cursor = 1, close_moves_apps;
+// The metaspace: off an item's edge into the space, to arrange by the mouse alone (no Alt+Q).
+static int metaspace = 1;
 // Bright pictures dimmed: white is hard on the eyes in the glasses, dark pictures aren't. Each display
 // gives off at most as much light, on average, as a white one shown at DIM_WHITE (a pixel value); a
 // darker picture is left alone, a brighter one dimmed to it. Off, gentle, medium, strong.
@@ -263,6 +297,7 @@ static void load_settings(void) {
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "place %31s", word) == 1) place_at_cursor = strcmp(word, "gaze") != 0;
         else if (sscanf(line, "close-virtual %31s", word) == 1) close_moves_apps = !strcmp(word, "move");
+        else if (sscanf(line, "off-edge %31s", word) == 1) metaspace = strcmp(word, "stops") != 0;
         else if (sscanf(line, "dim-bright %31s", word) == 1) {
             for (int k = 0; k < DIM_LEVELS; k++)
                 if (!strcmp(word, DIM_NAMES[k])) dim_level = k;
@@ -289,9 +324,9 @@ static void save_settings(void) {
     FILE *f = fopen(tmp, "w");
     if (!f) return;
     fprintf(f, "# xdesk settings (the S panel while arranging)\n"
-               "place %s\nwindow %d %d %.4g\nvirtual %d %d %.4g\nclose-virtual %s\ndim-bright %s\nwindow-filter %s\n",
+               "place %s\nwindow %d %d %.4g\nvirtual %d %d %.4g\nclose-virtual %s\ndim-bright %s\nwindow-filter %s\noff-edge %s\n",
             place_at_cursor ? "cursor" : "gaze", new_window.w, new_window.h, new_window.scale, new_virtual.w, new_virtual.h, new_virtual.scale,
-            close_moves_apps ? "move" : "apps", DIM_NAMES[dim_level], FILTER_IDS[window_filter]);
+            close_moves_apps ? "move" : "apps", DIM_NAMES[dim_level], FILTER_IDS[window_filter], metaspace ? "space" : "stops");
     fclose(f);
     rename(tmp, settings_path);
 }
@@ -318,10 +353,15 @@ static float dim_target(const Item *it) {
 /** What [it]'s picture's values are multiplied by now: its brightness, and the dimming. */
 static float gain_of(const Item *it) { return it->brightness * (it->dim > 0 ? it->dim : 1); }
 
+/** A curved item's radius: its middle's distance from the line straight up through the eyes, which
+ * everything curved bends round (so a row of them at one distance is one curve, however wide each). */
+static float radius_of(const Item *it) { return it->curved ? it->distance * cosf((it->pitch + home) / DEG) : it->distance; }
+
 /** An item in the world: its centre, its right, up and facing (unit; the facing points away from the
- * viewer), half its width and height, and the curve's radius (metres). */
+ * viewer), the level way out from the line up through the eyes to its centre, half its width and
+ * height, and the curve's radius (metres). */
 typedef struct {
-    float c[3], r[3], u[3], n[3];
+    float c[3], r[3], u[3], n[3], o[3];
     float hw, hh, distance;
     int curved;
 } Surface;
@@ -339,56 +379,57 @@ static void surface_of(const Item *it, Surface *s) {
     direction(it->yaw, it->pitch, s->n);
     for (int i = 0; i < 3; i++) s->c[i] = s->n[i] * it->distance;
     s->r[0] = cosf(it->yaw / DEG), s->r[1] = 0, s->r[2] = sinf(it->yaw / DEG);
+    s->o[0] = sinf(it->yaw / DEG), s->o[1] = 0, s->o[2] = -cosf(it->yaw / DEG);
     cross3(s->r, s->n, s->u);
     // About its centre: turned on its up (+: its right edge away), then tilted on its right (+: its
-    // top away), then rolled on its facing (+: clockwise as seen).
-    if (it->turn != 0) turn_pair(s->r, s->n, it->turn);
+    // top away), then rolled on its facing (+: clockwise as seen). Curved, only tilted: its middle's
+    // up stays in the upright plane through the eyes, to be swept round them.
+    if (it->turn != 0 && !it->curved) turn_pair(s->r, s->n, it->turn);
     if (it->tilt != 0) turn_pair(s->u, s->n, it->tilt);
-    if (it->roll != 0) turn_pair(s->u, s->r, it->roll);
-    s->hw = it->width / 2, s->hh = s->hw / aspect_of(it), s->distance = it->distance, s->curved = it->curved;
+    if (it->roll != 0 && !it->curved) turn_pair(s->u, s->r, it->roll);
+    s->hw = it->width / 2, s->hh = s->hw / aspect_of(it), s->distance = radius_of(it), s->curved = it->curved;
 }
 
 /** The world point [x] across (along the curve, if curved) and [y] up from the centre, metres; and
- * the surface's right there (the curve's tangent). */
+ * the surface's right there (the curve's tangent). Curved, it's the line up its middle (as tilted)
+ * swept [x] round the line up through the eyes: a cylinder, or tilted a cone, whatever its size. */
 static void surface_point(const Surface *s, float x, float y, float *p, float *right) {
-    float th = s->curved ? x / s->distance : 0, cs = cosf(th), sn = sinf(th);
-    float across = s->curved ? s->distance * sn : x, nearer = s->curved ? s->distance * (1 - cs) : 0;
+    if (!s->curved) {
+        for (int i = 0; i < 3; i++) {
+            p[i] = s->c[i] + x * s->r[i] + y * s->u[i];
+            if (right) right[i] = s->r[i];
+        }
+        return;
+    }
+    float th = x / s->distance, cs = cosf(th), sn = sinf(th), q[3];
+    for (int i = 0; i < 3; i++) q[i] = s->c[i] + y * s->u[i];
+    float out = dot3(q, s->o), side = dot3(q, s->r);
     for (int i = 0; i < 3; i++) {
-        p[i] = s->c[i] + across * s->r[i] + y * s->u[i] - nearer * s->n[i];
-        if (right) right[i] = cs * s->r[i] - sn * s->n[i];
+        float o = cs * s->o[i] + sn * s->r[i], r = cs * s->r[i] - sn * s->o[i];
+        p[i] = out * o + side * r + (i == 1 ? q[1] : 0);
+        if (right) right[i] = r;
     }
 }
 
 /** Where ray [d] (unit, from the middle of the head) meets the surface: metres across (along the
  * curve) and up from its centre, and how far along the ray. */
 static int surface_hit(const Surface *s, const float *d, float *x, float *y, float *t) {
-    float dr = dot3(d, s->r), du = dot3(d, s->u), dn = dot3(d, s->n), along;
+    float along;
     if (!s->curved) {
-        float cn = dot3(s->c, s->n);
+        float cn = dot3(s->c, s->n), dn = dot3(d, s->n);
         if (dn < 1e-3f || cn <= 0) return 0;
         along = cn / dn;
         float q[3] = {d[0] * along - s->c[0], d[1] * along - s->c[1], d[2] * along - s->c[2]};
         *x = dot3(q, s->r), *y = dot3(q, s->u);
     } else {
-        // A cylinder about the item's up through o, the middle of the head while the item faces it.
-        // The ray meets it twice at most: of the hits ahead, the nearer on the item, else the one
-        // nearer the item's middle.
-        float o[3], R = s->distance, best = 1e9f, th = 0;
-        int on_it = 0;
-        for (int i = 0; i < 3; i++) o[i] = s->c[i] - R * s->n[i];
-        float orr = -dot3(o, s->r), ou = -dot3(o, s->u), on = -dot3(o, s->n);
-        float a = dr * dr + dn * dn, b = 2 * (orr * dr + on * dn), k = orr * orr + on * on - R * R, disc = b * b - 4 * a * k;
-        if (a < 1e-6f || disc < 0) return 0;
-        along = -1;
-        for (int sign = -1; sign <= 1; sign += 2) {
-            float ti = (-b + (float)sign * sqrtf(disc)) / (2 * a), thi = atan2f(orr + ti * dr, on + ti * dn);
-            if (ti <= 0) continue;
-            int inside = fabsf(thi * R) <= s->hw && fabsf(ou + ti * du) <= s->hh;
-            if (inside > on_it || (inside == on_it && (inside ? ti < along : fabsf(thi) < best)))
-                on_it = inside, best = fabsf(thi), along = ti, th = thi;
-        }
-        if (along < 0 || best > 3.0f) return 0;
-        *x = th * R, *y = ou + along * du;
+        // Swept round the line up through the eyes, which the ray starts on: in the upright plane
+        // through the ray and that line, the ray and the item's middle line cross once.
+        float dh = hypotf(d[0], d[2]), cr = dot3(s->c, s->o), ur = dot3(s->u, s->o), det = ur * d[1] - dh * s->u[1];
+        if (fabsf(det) < 1e-6f) return 0;
+        along = (ur * s->c[1] - cr * s->u[1]) / det;
+        float th = atan2f(d[0] * s->r[0] + d[2] * s->r[2], d[0] * s->o[0] + d[2] * s->o[2]);
+        if (along <= 0 || fabsf(th) > 3.0f) return 0;
+        *x = th * s->distance, *y = (dh * s->c[1] - d[1] * cr) / det;
     }
     if (t) *t = along;
     return 1;
@@ -412,7 +453,8 @@ static void point_at(const Item *it, float u, float v, float *p, float *right) {
 }
 static void point_on(const Item *it, float u, float v, float *p) { point_at(it, u, v, p, NULL); }
 
-/** Its width as an angle at the eye, radians; and the width that makes an angle, at a distance. */
+/** Its width as an angle at the eye, radians (curved, about: its arc over its distance); and the
+ * width that makes an angle, at a distance. */
 static float angle_wide(const Item *it) {
     return it->curved ? it->width / it->distance : 2 * atanf(it->width / 2 / it->distance);
 }
@@ -435,7 +477,7 @@ static void sanitize(char *s) {
 /** The items and the zoom, as the layout file has them. */
 static void write_items(FILE *f) {
     fprintf(f, "# xdesk layout (degrees, metres). output: name yaw pitch width distance curved turn tilt roll brightness\n"
-               "# window: stableID class title yaw pitch width distance curved pixels-wide pixels-high scale free-shape turn tilt roll brightness\n"
+               "# window: stableID class title yaw pitch width distance curved pixels-wide pixels-high scale free-shape turn tilt roll brightness home-workspace\n"
                "# empty (a window's display, empty) and virtual (a virtual monitor): as a window, from yaw on\n");
     if (space_zoom != 1) fprintf(f, "zoom %.4f\n", space_zoom);
     for (int i = 0; i < item_count; i++) {
@@ -448,9 +490,9 @@ static void write_items(FILE *f) {
             fprintf(f, "%s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f %.2f\n", it->kind == VIRTUAL ? "virtual" : "empty", it->yaw, it->pitch,
                     it->width, it->distance, it->curved, it->px_w, it->px_h, it->scale, it->free_shape, it->turn, it->tilt, it->roll, it->brightness);
         } else {
-            fprintf(f, "window %s %s %s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f %.2f\n", it->key, it->cls[0] ? it->cls : "-",
+            fprintf(f, "window %s %s %s %.2f %.2f %.3f %.3f %d %d %d %.4g %d %.1f %.1f %.1f %.2f %d\n", it->key, it->cls[0] ? it->cls : "-",
                     it->title[0] ? it->title : "-", it->yaw, it->pitch, it->width, it->distance, it->curved, it->px_w, it->px_h,
-                    it->scale, it->free_shape, it->turn, it->tilt, it->roll, it->brightness);
+                    it->scale, it->free_shape, it->turn, it->tilt, it->roll, it->brightness, it->home_ws);
         }
     }
 }
@@ -477,8 +519,8 @@ static Item *add_item(int kind, const char *key, const char *cls) {
     it->kind = kind;
     snprintf(it->key, sizeof it->key, "%s", key);
     snprintf(it->cls, sizeof it->cls, "%s", cls ? cls : "");
-    it->distance = DEFAULT_DISTANCE, it->brightness = 1, it->light = -1;
-    it->width = width_for(0, 50 / DEG, DEFAULT_DISTANCE);
+    it->distance = DEFAULT_DISTANCE, it->brightness = 1, it->light = -1, it->curved = 1; // round the eyes, as all of a row
+    it->width = width_for(it->curved, 50 / DEG, DEFAULT_DISTANCE);
     const Shape *shape = kind == VIRTUAL ? &new_virtual : &new_window;
     it->px_w = shape->w, it->px_h = shape->h, it->scale = clean_scale(shape->w, shape->h, shape->scale);
     // A monitor is mirrored from the start; a window once it has its display.
@@ -508,7 +550,7 @@ static void remove_item(int i) { remove_item_closing(i, 0); }
 static int parse_item(const char *line, Item *it) {
     char kind[16], key[64], cls[64] = "-", title[64] = "-";
     float yaw, pitch, width, distance, scale = 1, turn = 0, tilt = 0, roll = 0, bright = 1;
-    int curved = 0, pw = DISPLAY_W, ph = DISPLAY_H, free_shape = 0;
+    int curved = 0, pw = DISPLAY_W, ph = DISPLAY_H, free_shape = 0, home_ws = 0;
     memset(it, 0, sizeof *it);
     if (sscanf(line, "%15s", kind) < 1 || kind[0] == '#') return 0;
     if ((!strcmp(kind, "empty") || !strcmp(kind, "virtual")) &&
@@ -521,9 +563,9 @@ static int parse_item(const char *line, Item *it) {
     } else if (!strcmp(kind, "output") &&
         sscanf(line, "%*s %*s %f %f %f %f %d %f %f %f %f", &yaw, &pitch, &width, &distance, &curved, &turn, &tilt, &roll, &bright) >= 4) {
         it->kind = OUTPUT;
-    } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %63s %f %f %f %f %d %d %d %f %d %f %f %f %f", cls, title, &yaw, &pitch, &width,
-                                                 &distance, &curved, &pw, &ph, &scale, &free_shape, &turn, &tilt, &roll, &bright) >= 11) {
-        it->kind = WINDOW, it->dormant = 1;
+    } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %63s %f %f %f %f %d %d %d %f %d %f %f %f %f %d", cls, title, &yaw, &pitch, &width,
+                                                 &distance, &curved, &pw, &ph, &scale, &free_shape, &turn, &tilt, &roll, &bright, &home_ws) >= 11) {
+        it->kind = WINDOW, it->dormant = 1, it->home_ws = home_ws > 0 ? home_ws : 0;
     } else if (!strcmp(kind, "window") && sscanf(line, "%*s %*s %63s %f %f %f %f", cls, &yaw, &pitch, &width, &distance) == 5) {
         it->kind = WINDOW, it->dormant = 1; // before windows had displays
         snprintf(title, sizeof title, "-");
@@ -555,7 +597,7 @@ static Item *adopt(const Item *from) {
     if (!it) return NULL;
     snprintf(it->title, sizeof it->title, "%s", from->title);
     place_as(it, from);
-    it->dormant = from->dormant, it->empty = from->empty;
+    it->dormant = from->dormant, it->empty = from->empty, it->home_ws = from->home_ws;
     return it;
 }
 
@@ -582,13 +624,16 @@ static void load_layout(void) {
     printf("layout from %s: %d items\n", layout_path, item_count);
 }
 
-// ---- Hyprland: polled on a thread of its own; the cursor every 8 ms, the rest every 250 ms ----
+// ---- Hyprland: polled on a thread of its own; the cursor every 8 ms, the focused window every 32 ms
+// (with the cursor then: a window being dragged goes with it), the rest every 250 ms ----
 
 static pthread_mutex_t hy_lock = PTHREAD_MUTEX_INITIALIZER;
 static HyprMonitor hy_monitors[HYPR_MAX_MONITORS];
 static HyprWindow hy_windows[HYPR_MAX_WINDOWS];
 static int hy_monitor_count, hy_window_count, hy_layout_ok, hy_cursor_x, hy_cursor_y, hy_cursor_ok;
 static uint64_t hy_layout_at;
+static HyprWindow hy_active;
+static int hy_active_cx, hy_active_cy, hy_active_seq; // the cursor when it was read, and which reading
 // Asked of the thread: focus a window (or a monitor), then put the cursor somewhere.
 static char want_focus[24], want_focus_monitor[16];
 static int want_warp, want_warp_x, want_warp_y;
@@ -600,7 +645,7 @@ static void *hypr_thread(void *arg) {
     static HyprWindow wins[HYPR_MAX_WINDOWS];
     uint64_t next_layout = 0;
     int hands_off = getenv("XDESK_TEST") != NULL; // offscreen tests: the real cursor is someone's
-    for (;;) {
+    for (unsigned turn = 0;; turn++) {
         pthread_mutex_lock(&hy_lock);
         char focus[24], focus_monitor[16];
         memcpy(focus, want_focus, sizeof focus);
@@ -614,6 +659,8 @@ static void *hypr_thread(void *arg) {
         if (warp && !hands_off) hypr_move_cursor(wx, wy);
         if (focus[0] || focus_monitor[0] || warp) next_layout = 0; // what that changed, at once
         int x, y, ok = hypr_cursor(&x, &y) == 0;
+        HyprWindow active;
+        int got_active = ok && turn % 4 == 0 && hypr_active(&active) == 0;
         int nm = -1, nw = -1;
         if (now_ns() >= next_layout) {
             nm = hypr_monitors(mons, HYPR_MAX_MONITORS);
@@ -624,6 +671,7 @@ static void *hypr_thread(void *arg) {
         pthread_mutex_lock(&hy_lock);
         if (ok) hy_cursor_x = x, hy_cursor_y = y;
         hy_cursor_ok = ok;
+        if (got_active) hy_active = active, hy_active_cx = x, hy_active_cy = y, hy_active_seq++;
         if (nm >= 0 && nw >= 0) {
             memcpy(hy_monitors, mons, sizeof *mons * (size_t)nm), hy_monitor_count = nm;
             memcpy(hy_windows, wins, sizeof *wins * (size_t)nw), hy_window_count = nw;
@@ -698,6 +746,15 @@ static void name_display(Item *it) {
     }
 }
 
+/** Where item [it]'s display's windows wait out of sight while xdesk isn't running: a virtual
+ * monitor's on one of its own, by its place among them (the layout keeps their order). */
+static void park_of(const Item *it, char *out, size_t cap) {
+    int k = 0;
+    for (const Item *o = items; o <= it; o++) k += o->kind == VIRTUAL;
+    if (it->kind == VIRTUAL) snprintf(out, cap, "xdesk-v%d", k);
+    else snprintf(out, cap, "xdesk");
+}
+
 /** Each display's place: the first one's left edge on the monitors' right edge (lan-mouse puts no
  * strip on a left edge that meets a right edge), each next one's on the one before's, and each
  * lower than the one before by a gap, so no two share an edge the cursor could cross by itself.
@@ -720,6 +777,7 @@ static void place_displays(void) {
         DisplaySpec s = {.w = it->px_w, .h = it->px_h, .scale = it->scale, .x = x, .y = y, .desktop = it->kind == VIRTUAL};
         snprintf(s.name, sizeof s.name, "%s", it->disp);
         snprintf(s.address, sizeof s.address, "%s", it->empty ? "" : it->address);
+        if (it->kind == VIRTUAL) park_of(it, s.park, sizeof s.park); // its windows from the last run
         x += lw, y += lh + DISPLAY_GAP;
         if (!s.address[0] && it->kind == WINDOW && !it->empty) continue;
         if (it->disp_state == DISPLAY_NONE) {
@@ -748,7 +806,8 @@ static void close_display(Item *it, int close_apps) {
 static void give_display(Item *it, const HyprWindow *w) {
     window_fields(it, w);
     it->dormant = 0, it->missing_since = 0;
-    it->home_ws = home_of(w);
+    int home = home_of(w);
+    if (home > 0 || w->workspace >= 0) it->home_ws = home; // found waiting out of sight: its home from the layout
     name_display(it);
     it->disp_state = DISPLAY_NONE;
 }
@@ -821,6 +880,24 @@ static void fill_with(Item *it, const HyprWindow *w) {
     touch();
 }
 
+// A window being dragged (Hyprland's move: Super and the mouse, or its title bar). Hyprland doesn't
+// say so: the focused window is seen going where the cursor goes, and it's let go when the cursor
+// moves without it, or it moves alone (Hyprland put it back in its tiles), or another is focused.
+static int window_dragged;
+static HyprWindow seen_active;
+static int seen_cx, seen_cy, seen_seq;
+
+static void watch_drag(const HyprWindow *w, int cx, int cy, int seq) {
+    if (seq == seen_seq) return;
+    int same = seen_seq && w->address[0] && !strcmp(w->address, seen_active.address), was = window_dragged;
+    int dcx = cx - seen_cx, dcy = cy - seen_cy, dwx = w->x - seen_active.x, dwy = w->y - seen_active.y;
+    if (!same || (window_dragged && !w->floating)) window_dragged = 0;
+    else if (abs(dcx) + abs(dcy) >= 6) window_dragged = abs(dwx - dcx) <= 12 && abs(dwy - dcy) <= 12; // Hyprland's own snapping, a little
+    else if (abs(dwx) + abs(dwy) >= 3) window_dragged = 0;
+    if (window_dragged != was) printf("%s\n", window_dragged ? "a window dragged" : "the window let go");
+    seen_active = *w, seen_cx = cx, seen_cy = cy, seen_seq = seq;
+}
+
 /** Hyprland's news into the items: where each is, whether it can be used; closed windows leave
  * their displays empty, and a window opened on an empty one fills it. */
 static void sync_items(void) {
@@ -829,13 +906,21 @@ static void sync_items(void) {
     memcpy(monitors, hy_monitors, sizeof *monitors * (size_t)monitor_count);
     memcpy(windows, hy_windows, sizeof *windows * (size_t)window_count);
     cursor_x = hy_cursor_x, cursor_y = hy_cursor_y, cursor_ok = hy_cursor_ok;
+    HyprWindow active = hy_active;
+    int active_cx = hy_active_cx, active_cy = hy_active_cy, active_seq = hy_active_seq;
     pthread_mutex_unlock(&hy_lock);
+    watch_drag(&active, active_cx, active_cy, active_seq);
     if (!layout_ok) return;
     glasses_monitor_known = 0;
     for (int i = 0; i < monitor_count; i++)
         if (strstr(monitors[i].description, "XREAL")) glasses_monitor = monitors[i], glasses_monitor_known = 1;
     find_dormant();
     uint64_t now = now_ns();
+    static int unparked;
+    if (!unparked && now > started_at + RESTORE_NS + UNPARK_AFTER_NS && !testing) {
+        unparked = 1;
+        displays_unpark_rest(); // what waited out of sight since the last run and nothing took back
+    }
     for (int i = item_count - 1; i >= 0; i--) {
         Item *it = &items[i];
         it->present = 0, it->reachable = 0;
@@ -979,10 +1064,30 @@ static int project(const float *d, float *px, float *py) {
 
 static void gaze(float *d) { d[0] = -head[2], d[1] = -head[5], d[2] = -head[8]; }
 
+/** World direction [d] brought into view, if it isn't: onto the picture's edge nearest it, [margin]
+ * pixels in (where the viewer looks, if it's behind). */
+static void into_view(float *d, float margin) {
+    float x, y;
+    if (project(d, &x, &y)) return;
+    if (!project_ahead(d, &x, &y)) {
+        gaze(d);
+        return;
+    }
+    float tx = app_tan_x(), ty = tx * (float)view_h / (float)view_w;
+    x = clampf(x, margin, (float)view_w - margin), y = clampf(y, margin, (float)view_h - margin);
+    float vx = (2 * x / (float)view_w - 1) * tx, vy = (1 - 2 * y / (float)view_h) * ty, vz = -1;
+    // Head to world: the rotation (row-major) times the head's direction.
+    d[0] = head[0] * vx + head[1] * vy + head[2] * vz;
+    d[1] = head[3] * vx + head[4] * vy + head[5] * vz;
+    d[2] = head[6] * vx + head[7] * vy + head[8] * vz;
+    float n = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    for (int k = 0; k < 3; k++) d[k] /= n;
+}
+
 // ---- the mouse ----
 
 enum { USE, ARRANGE };
-enum { NONE, PRESS, MOVE, RESIZE, MOVE_ALL, SLIDE, PANEL_MOVE };
+enum { NONE, PRESS, MOVE, RESIZE, MOVE_ALL, SLIDE, PANEL_MOVE, DRAW, ORIENT };
 enum { LEFT, RIGHT, TOP, BOTTOM };
 static int mode = USE;
 static float cursor_yaw, cursor_pitch; // the world cursor, degrees
@@ -997,13 +1102,25 @@ static Binding held;   // what holds MOVE_ALL: letting it go ends it
 static Surface drag_frame;
 static float drag_fx, drag_fy, drag_hw, drag_hh, drag_width0;
 static int drag_sx, drag_sy, drag_px_w0;
+// The metaspace: arranging because the cursor went off item [space_from] at [space_from_u, _v], by
+// the mouse alone; back in use as soon as it's on an item again.
+static int in_meta, space_from = -1, edges_ready, space_hinted;
+static float space_from_u, space_from_v;
+static float trap_push, trap_along; // pushes onto xdesk's own output past an item's edge, added up
+static uint64_t trap_push_at;
+static int trap_edge;
+static int bar_hover = -1, dot_hover = -1; // the item whose bar or dot is under the world cursor
+static int orienting = -1;   // the item whose bar turns and tilts it, not moves it (its menu)
+static int snap_x = -1, snap_y = -1; // what a moved item snapped to, across and up and down
+static float draw_yaw0, draw_pitch0, draw_distance; // a new display being drawn: where it started
+static float space_rate; // degrees the world cursor goes per pixel the mouse does: as on the item it came off
 // Use: the item the real cursor is on and where.
 static int desk_item = -1, warp_item = -1, prev_ok, prev_x, prev_y, focus_item = -1;
 static float desk_u = 0.5f, desk_v = 0.5f;
 static uint64_t warp_at, focus_at, rescued_at, monitor_focus_at;
 // The right-click menu: pages of rows, hung where it was opened.
 enum { PAGE_MAIN, PAGE_RESOLUTION, PAGE_SCALE, PAGE_BRIGHTNESS };
-enum { M_NONE, M_PAGE, M_BACK, M_RESOLUTION, M_FREE, M_SCALE_HEAD, M_SLIDER, M_CURVE, M_SQUARE, M_OUT, M_BRIGHTNESS };
+enum { M_NONE, M_PAGE, M_BACK, M_RESOLUTION, M_FREE, M_SCALE_HEAD, M_SLIDER, M_CURVE, M_SQUARE, M_OUT, M_BRIGHTNESS, M_ORIENT, M_WALL };
 #define MAX_ROWS 20
 typedef struct {
     char text[200];
@@ -1030,8 +1147,9 @@ void app_set_command_handler(void (*handler)(const char *)) { command_handler = 
 
 /** Item [i] left: the indices that pointed at it point nowhere, the ones after it move down. */
 static void forget_index(int i) {
-    int *refs[] = {&hover, &drag_item, &desk_item, &warp_item, &menu_item, &last_click_item, &focus_item};
-    for (int k = 0; k < 7; k++) {
+    int *refs[] = {&hover, &drag_item, &desk_item, &warp_item, &menu_item, &last_click_item, &focus_item,
+                   &space_from, &orienting, &bar_hover, &dot_hover, &snap_x, &snap_y};
+    for (int k = 0; k < (int)(sizeof refs / sizeof *refs); k++) {
         if (*refs[k] == i) *refs[k] = -1;
         else if (*refs[k] > i) (*refs[k])--;
     }
@@ -1117,7 +1235,8 @@ static void box_of(const Item *it, float yaw0, float *y_lo, float *y_hi, float *
 
 /** Off item [i] through [edge], [along] it (0-1): onto the next item that way, across any gap
  * (and a little to the side, going left or right; up or down only onto one straight above or
- * below, so a throw up to the bar stays on the bar). 1 if there was one. */
+ * below, so a throw up to the bar stays on the bar). 1 if there was one. With the metaspace, only a
+ * window being dragged goes across so (it goes with the cursor); the cursor goes through the space. */
 static int cross(int i, int edge, float along) {
     Item *from = &items[i];
     float p[3];
@@ -1198,6 +1317,506 @@ static int nearest_to_gaze(void) {
     return found;
 }
 
+// ---- the metaspace: off an item's edge into the space, arranging by the mouse alone ----
+
+static void enter_space(int i, int edge, float along);
+static void space_motion(float dx, float dy);
+
+static float smooth(float e0, float e1, float x) {
+    float t = clampf((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+}
+
+/** The output an item is seen on: a monitor's own, or a window's display (or a virtual monitor). */
+static const char *output_of(const Item *it) { return it->kind == OUTPUT ? it->key : it->disp; }
+
+/** The item on output [name] (the one in use, if it's that), or -1. */
+static int item_on_output(const char *name) {
+    if (desk_item >= 0 && desk_item < item_count && !strcmp(output_of(&items[desk_item]), name)) return desk_item;
+    for (int i = 0; i < item_count; i++)
+        if (items[i].reachable && !items[i].dormant && !strcmp(output_of(&items[i]), name)) return i;
+    return -1;
+}
+
+/** 1 if another output meets monitor [m] along its [edge] in Hyprland's layout: the cursor goes on there. */
+static int next_to(const HyprMonitor *m, int edge) {
+    for (int k = 0; k < monitor_count; k++) {
+        const HyprMonitor *o = &monitors[k];
+        if (o == m) continue;
+        int across = o->y < m->y + m->h && o->y + o->h > m->y, updown = o->x < m->x + m->w && o->x + o->w > m->x;
+        if ((edge == LEFT && across && o->x + o->w == m->x) || (edge == RIGHT && across && o->x == m->x + m->w) ||
+            (edge == TOP && updown && o->y + o->h == m->y) || (edge == BOTTOM && updown && o->y == m->y + m->h))
+            return 1;
+    }
+    return 0;
+}
+
+/** The output beyond monitor [m]'s [edge] in Hyprland's layout (its description), or "". */
+static const char *monitor_next_to(const HyprMonitor *m, int edge) {
+    for (int k = 0; k < monitor_count; k++) {
+        const HyprMonitor *o = &monitors[k];
+        if (o == m) continue;
+        int across = o->y < m->y + m->h && o->y + o->h > m->y, updown = o->x < m->x + m->w && o->x + o->w > m->x;
+        if ((edge == LEFT && across && o->x + o->w == m->x) || (edge == RIGHT && across && o->x == m->x + m->w) ||
+            (edge == TOP && updown && o->y + o->h == m->y) || (edge == BOTTOM && updown && o->y == m->y + m->h))
+            return o->description;
+    }
+    return "";
+}
+
+/** The edge strips the metaspace needs (edges.h): every edge of an item's output with nothing next to
+ * it in Hyprland's layout, where the cursor stops, but where another program has a strip already
+ * (lan-mouse's, to another computer). Along a bar at the top it's slow: what's left of a throw up to
+ * the bar's widgets isn't a push (and a click on the strip is the bar's, edges.c). */
+static int edges_wanted(EdgeSpec *want) {
+    memset(want, 0, sizeof *want * MAX_ITEMS);
+    int n = 0;
+    for (int i = 0; metaspace && layout_ok && i < item_count; i++) {
+        const Item *it = &items[i];
+        const char *out = output_of(it);
+        const HyprMonitor *m = out[0] ? monitor_named(out) : NULL;
+        if (!it->reachable || it->dormant || !m) continue;
+        int edges = 0;
+        for (int e = LEFT; e <= BOTTOM; e++)
+            if (!(m->edges_taken >> e & 1) && !next_to(m, e)) edges |= 1 << e;
+        if (!edges) continue;
+        snprintf(want[n].output, sizeof want[n].output, "%.31s", out);
+        want[n].slow = it->bar ? 1 << TOP : 0;
+        want[n++].edges = edges;
+    }
+    return n;
+}
+
+static void want_edges(void) {
+    EdgeSpec want[MAX_ITEMS];
+    if (edges_ready) edges_set(want, edges_wanted(want));
+}
+
+/** An item's bar (it moves the item) and dot (its menu), in its surface's metres from its centre (x
+ * across, y up): the bar's middle, half its width and height; the dot's middle and radius; and a
+ * degree there, in metres. */
+typedef struct {
+    float bx, by, bhw, bhh, dx, dy, dr, deg;
+} Handles;
+
+static void handles_of(const Item *it, const Surface *s, Handles *h) {
+    h->deg = it->distance * tanf(1 / DEG) / zoom;
+    h->bhw = clampf(0.1f * degrees_wide(it) * zoom, 2, 6) * h->deg, h->bhh = BAR_TALL / 2 * h->deg;
+    h->bx = 0, h->by = -s->hh - (BAR_GAP + BAR_TALL / 2) * h->deg;
+    h->dr = DOT_DEGREES / 2 * h->deg, h->dx = h->bhw + 0.8f * h->deg + h->dr, h->dy = h->by;
+}
+
+/** The nearest item whose bar or dot is under world direction [d]: into [bar] or [dot], the other -1. */
+static void handle_at(const float *d, int *bar, int *dot) {
+    float best = 1e9f;
+    *bar = *dot = -1;
+    for (int i = 0; i < item_count; i++) {
+        const Item *it = &items[i];
+        Surface s;
+        Handles h;
+        float x, y, t;
+        if (it->dormant) continue;
+        surface_of(it, &s);
+        if (!surface_hit(&s, d, &x, &y, &t) || t >= best) continue;
+        handles_of(it, &s, &h);
+        float pad = 0.35f * h.deg; // a little round them grabs them too
+        if (fabsf(x - h.bx) < h.bhw + pad && fabsf(y - h.by) < h.bhh + 1.5f * pad) *bar = i, *dot = -1, best = t;
+        else if (hypotf(x - h.dx, y - h.dy) < h.dr + pad) *dot = i, *bar = -1, best = t;
+    }
+}
+
+/** How much of item [it]'s bar shows with the world cursor where it is: all of it near the bar, none
+ * from 7 degrees away. */
+static float bar_near(const Item *it) {
+    Surface s;
+    Handles h;
+    float d[3], x, y;
+    direction(cursor_yaw, cursor_pitch, d);
+    surface_of(it, &s);
+    if (!surface_hit(&s, d, &x, &y, NULL)) return 0;
+    handles_of(it, &s, &h);
+    float off = hypotf(fmaxf(0, fabsf(x - h.bx) - h.bhw), fmaxf(0, fabsf(y - h.by) - h.bhh)) / h.deg;
+    return 1 - smooth(1.5f, 7, off);
+}
+
+/** What of the space is under the world cursor in the metaspace: an item's bar or dot, or a corner
+ * (or a free shape's side) to size it by. Its item in hover, else -1. */
+static void space_hover(const float *d) {
+    handle_at(d, &bar_hover, &dot_hover);
+    int corner, side, k = item_at(d, &corner, &side, NULL, NULL);
+    hover = bar_hover >= 0 ? bar_hover : dot_hover, hover_corner = hover_side = -1;
+    if (hover < 0 && k >= 0 && (corner >= 0 || side >= 0)) hover = k, hover_corner = corner, hover_side = side;
+}
+
+/** A candidate snap [delta] degrees away, to [who]: kept in [best], [out] and [snap] if it's the nearest yet. */
+static void try_snap(float delta, int who, float *best, float *out, int *snap) {
+    if (fabsf(delta) < *best) *best = fabsf(delta), *out = delta, *snap = who;
+}
+
+// The curve: whatever is curved bends round the line straight up through the eyes, so everything as
+// far from that line and tilted alike is on one cylinder (tilted, one cone), and a row of them
+// curves as one, however wide each is. A moved item goes onto the curve of the one it's moved beside
+// (its row's), or starts a row of its own over or under one: its edge along that one's, a bar's room
+// away, tilted to face the eyes. Every edge is then a circle round the eyes, so every gap is even
+// all along, and a row tilts as one (tilt_row).
+
+/** Item [k] as the curve sees it: the middles of its top and bottom edges, out from the line up
+ * through the eyes and up (metres), and the yaws of its sides from [yaw0], along its middle. */
+typedef struct {
+    float top[2], bottom[2], lo, hi;
+} Profile;
+
+static void profile_of(const Item *k, float yaw0, Profile *f) {
+    float p[3];
+    point_on(k, 0.5f, 0, p), f->top[0] = hypotf(p[0], p[2]), f->top[1] = p[1];
+    point_on(k, 0.5f, 1, p), f->bottom[0] = hypotf(p[0], p[2]), f->bottom[1] = p[1];
+    point_on(k, 0, 0.5f, p), f->lo = wrap(yaw_of(p) - yaw0);
+    point_on(k, 1, 0.5f, p), f->hi = wrap(yaw_of(p) - yaw0);
+    if (f->lo > f->hi) {
+        float t = f->lo;
+        f->lo = f->hi, f->hi = t;
+    }
+}
+
+/** Its middle, and the way up it (unit), out and up. */
+static void line_of(const Profile *f, float *mid, float *up) {
+    float d[2] = {f->top[0] - f->bottom[0], f->top[1] - f->bottom[1]}, len = fmaxf(1e-4f, hypotf(d[0], d[1]));
+    mid[0] = (f->top[0] + f->bottom[0]) / 2, mid[1] = (f->top[1] + f->bottom[1]) / 2, up[0] = d[0] / len, up[1] = d[1] / len;
+}
+
+/** The pitch a point [q] (out from the line up through the eyes, and up) is seen at. */
+static float pitch_at(const float *q) { return atan2f(q[1], q[0]) * DEG - home; }
+
+/** How far up the line through [at] going [up] (out and up) is seen at [pitch]: metres. */
+static float up_to(const float *at, const float *up, float pitch) {
+    float t = tanf(clampf(pitch + home, -85, 85) / DEG), den = up[1] - t * up[0];
+    return fabsf(den) < 1e-4f ? 0 : (t * at[0] - at[1]) / den;
+}
+
+/** The middle and the way up of an item [hh] metres half as tall whose bottom edge is at [edge]
+ * (top, if [dir] is -1), tilted to face the eyes. */
+static void facing_off(const float *edge, float hh, int dir, float *mid, float *up) {
+    float w = atan2f(edge[1], edge[0]);
+    for (int k = 0; k < 8; k++) {
+        up[0] = -sinf(w), up[1] = cosf(w);
+        mid[0] = edge[0] + (float)dir * hh * up[0], mid[1] = edge[1] + (float)dir * hh * up[1];
+        w = atan2f(mid[1], mid[0]);
+    }
+}
+
+/** [it] at [yaw], its middle at [mid] (out from the line up through the eyes, and up) and its up
+ * along [up]: on the curve that line swept round the eyes makes (flat, touching it). */
+static void onto_curve(Item *it, float yaw, const float *mid, const float *up) {
+    it->yaw = wrap(yaw), it->pitch = clampf(pitch_at(mid), -MAX_PITCH, MAX_PITCH);
+    it->distance = clampf(hypotf(mid[0], mid[1]), MIN_DISTANCE, MAX_DISTANCE);
+    float slope = atan2f(-up[0], up[1]) * DEG; // +: its top toward the eyes
+    it->turn = it->roll = 0, it->tilt = clampf(it->pitch + home - slope, -MAX_TURN, MAX_TURN);
+}
+
+/** Whether [g]'s middle line is the line through [at] going [up]: the same curve. */
+static int on_line(const Profile *g, const float *at, const float *up) {
+    float m[2], u[2];
+    line_of(g, m, u);
+    return fabsf(u[0] * up[1] - u[1] * up[0]) < 0.01f && fabsf((m[0] - at[0]) * up[1] - (m[1] - at[1]) * up[0]) < 0.005f * hypotf(at[0], at[1]);
+}
+
+// Where a moved item could go up or down its row's curve: how far up it, to whom, whether lined up
+// with one of that row, and which edges lined up (-1 bottoms, 1 tops, else 0).
+typedef struct {
+    float s;
+    int who, own, edge;
+} Spot;
+
+static int tidying; // curve_all: a row over the eyes lines up its bottoms, one under them its tops
+
+static void keep_in_bounds(Item *it);
+// A moved item's width to the eye and its distance at the press: kept as wide on any curve, and as
+// far while there's nothing near.
+static float drag_angle, drag_far;
+
+/** A moved item onto the curve, kept as wide to the eye. Up and down: onto the curve of the nearest
+ * it's level with (its row, however far round), its top, bottom or middle lined up with one's nearby
+ * or with the eyes' level, or a bar's room over or under one, if near; else a row of its own over or
+ * under one (8 degrees or nearer), a bar's room away, if near; else facing the eyes, as far out as
+ * the nearest. Across: its sides and middle onto another's nearby (or straight ahead), side by side
+ * a little apart, or lined up. Only items marked in [among] count (NULL: all); it snaps [range]
+ * degrees at most. What it snapped to in snap_x and snap_y (-2: ahead or level). */
+static void snap_move(int i, const unsigned char *among, float range) {
+    Item *it = &items[i];
+    static Profile f[MAX_ITEMS];
+    // Half its height a metre away, at the width to the eye it keeps.
+    float per_m = (it->curved ? drag_angle / 2 : tanf(drag_angle / 2)) / aspect_of(it), hw0 = degrees_wide(it) / 2, hh0 = degrees_tall(it) / 2;
+    float bottom0 = it->pitch - hh0, top0 = it->pitch + hh0, row_gap = 360, stack_gap = 8, near_gap = 8;
+    int row = -1, stack = -1, nearest = -1;
+    for (int k = 0; k < item_count; k++) {
+        if (k == i || items[k].dormant || (among && !among[k])) continue;
+        profile_of(&items[k], it->yaw, &f[k]);
+        float bottom = pitch_at(f[k].bottom), top = pitch_at(f[k].top), middle = (bottom + top) / 2;
+        float gx = fmaxf(0, fmaxf(f[k].lo - hw0, -hw0 - f[k].hi)), gy = fmaxf(0, fmaxf(bottom - top0, bottom0 - top));
+        int level = (it->pitch >= bottom && it->pitch <= top) || (middle >= bottom0 && middle <= top0);
+        if (level && gx < row_gap) row_gap = gx, row = k;
+        if (!level && gx == 0 && gy < stack_gap) stack_gap = gy, stack = k;
+        if (fmaxf(gx, gy) < near_gap) near_gap = fmaxf(gx, gy), nearest = k;
+    }
+    // Up and down, a few times over: how tall it is depends on how far it ends up.
+    float mid[2], up[2], far = it->distance, hh = 0;
+    for (int pass = 0; pass < 3; pass++, far = hypotf(mid[0], mid[1])) {
+        float best = range, s;
+        hh = per_m * far, snap_y = -1;
+        if (row >= 0) {
+            // Onto its row's curve; up or down it, lined up with one of that row if near (the row kept
+            // even), else with one nearby, the eyes' level, or a bar's room over or under one; never
+            // nearer than that to one it's over or under.
+            static Spot spots[MAX_ITEMS * 5 + 1];
+            float at[2];
+            int n = 0;
+            line_of(&f[row], at, up);
+            s = up_to(at, up, it->pitch);
+            spots[n++] = (Spot){up_to(at, up, 0), -2, 0, 0};
+            for (int k = 0; k < item_count; k++) {
+                if (k == i || items[k].dormant || (among && !among[k]) || f[k].lo > hw0 + 30 || f[k].hi < -hw0 - 30) continue;
+                float bottom = pitch_at(f[k].bottom), top = pitch_at(f[k].top);
+                int own = on_line(&f[k], at, up);
+                spots[n++] = (Spot){up_to(at, up, top) - hh, k, own, 1};
+                spots[n++] = (Spot){up_to(at, up, bottom) + hh, k, own, -1};
+                spots[n++] = (Spot){up_to(at, up, (bottom + top) / 2), k, own, 0};
+                if (f[k].lo < hw0 && f[k].hi > -hw0) { // over or under it
+                    spots[n++] = (Spot){up_to(at, up, top + SNAP_GAP_BELOW) + hh, k, 0, 0};
+                    spots[n++] = (Spot){up_to(at, up, bottom - SNAP_GAP_BELOW) - hh, k, 0, 0};
+                }
+            }
+            int edge = it->pitch > hh0 ? -1 : it->pitch < -hh0 ? 1 : 0;
+            for (int tier = tidying && edge ? 2 : 1; tier >= 0 && snap_y == -1; tier--)
+                for (int j = 0; j < n; j++) {
+                    if (spots[j].own < (tier > 0) || (tier == 2 && spots[j].edge != edge)) continue;
+                    float b[2] = {at[0] + (spots[j].s - hh) * up[0], at[1] + (spots[j].s - hh) * up[1]};
+                    float t[2] = {at[0] + (spots[j].s + hh) * up[0], at[1] + (spots[j].s + hh) * up[1]};
+                    float m[2] = {at[0] + spots[j].s * up[0], at[1] + spots[j].s * up[1]};
+                    float pb = pitch_at(b), pt = pitch_at(t), pm = pitch_at(m), d = fabsf(pm - it->pitch);
+                    if (d >= best) continue;
+                    int clear = 1;
+                    for (int k = 0; k < item_count && clear; k++) {
+                        if (k == i || items[k].dormant || (among && !among[k]) || f[k].lo >= hw0 || f[k].hi <= -hw0 || on_line(&f[k], at, up)) continue;
+                        float kb = pitch_at(f[k].bottom), kt = pitch_at(f[k].top);
+                        clear = (kb + kt) / 2 < pm ? pb >= kt + SNAP_GAP_BELOW - 0.05f : pt <= kb - SNAP_GAP_BELOW + 0.05f;
+                    }
+                    if (clear) best = d, s = spots[j].s, snap_y = spots[j].who;
+                }
+            mid[0] = at[0] + s * up[0], mid[1] = at[1] + s * up[1];
+        } else {
+            // Facing the eyes, as far out as the nearest (else as far as it was); level with the eyes, or
+            // lined up with one nearby, if near; or a row of its own over or under one.
+            float out = drag_far * cosf((it->pitch + home) / DEG), pitch = it->pitch, dp = 0;
+            if (nearest >= 0) out = (f[nearest].top[0] + f[nearest].bottom[0]) / 2;
+            try_snap(-it->pitch, -2, &best, &dp, &snap_y);
+            for (int k = 0; k < item_count; k++) {
+                if (k == i || items[k].dormant || (among && !among[k]) || f[k].lo > hw0 + 30 || f[k].hi < -hw0 - 30) continue;
+                float bottom = pitch_at(f[k].bottom), top = pitch_at(f[k].top);
+                try_snap(top - top0, k, &best, &dp, &snap_y);
+                try_snap(bottom - bottom0, k, &best, &dp, &snap_y);
+                try_snap((bottom + top) / 2 - it->pitch, k, &best, &dp, &snap_y);
+            }
+            pitch += dp;
+            float e = (pitch + home) / DEG;
+            mid[0] = out, mid[1] = out * tanf(e), up[0] = -sinf(e), up[1] = cosf(e);
+            if (stack >= 0) {
+                for (int dir = -1; dir <= 1; dir += 2) {
+                    const float *rim = dir > 0 ? f[stack].top : f[stack].bottom;
+                    float at = (pitch_at(rim) + (float)dir * SNAP_GAP_BELOW + home) / DEG, edge[2] = {rim[0], rim[0] * tanf(at)}, m[2], u[2];
+                    facing_off(edge, hh, dir, m, u);
+                    float d = fabsf(pitch_at(m) - it->pitch);
+                    if (d < best) best = d, snap_y = stack, memcpy(mid, m, sizeof m), memcpy(up, u, sizeof u);
+                }
+            }
+        }
+    }
+    // Across, at the width it'll have there.
+    float hw = width_for(it->curved, drag_angle, far) / 2;
+    float half = (it->curved ? hw / mid[0] : atanf(hw / mid[0])) * DEG, bx = range, dx = 0;
+    float bottom1 = pitch_at((float[2]){mid[0] - hh * up[0], mid[1] - hh * up[1]});
+    float top1 = pitch_at((float[2]){mid[0] + hh * up[0], mid[1] + hh * up[1]});
+    snap_x = -1;
+    try_snap(-wrap(it->yaw), -2, &bx, &dx, &snap_x);
+    for (int k = 0; k < item_count; k++) {
+        if (k == i || items[k].dormant || (among && !among[k]) || fabsf(f[k].lo + f[k].hi) / 2 > 90) continue;
+        float lo = f[k].lo, hi = f[k].hi, bottom = pitch_at(f[k].bottom), top = pitch_at(f[k].top);
+        if (bottom < top1 + 0.5f && top > bottom1 - 0.5f) {
+            try_snap(lo - SNAP_GAP - half, k, &bx, &dx, &snap_x);
+            try_snap(hi + SNAP_GAP + half, k, &bx, &dx, &snap_x);
+        }
+        if (bottom < top1 + 25 && top > bottom1 - 25) {
+            try_snap(lo + half, k, &bx, &dx, &snap_x);
+            try_snap(hi - half, k, &bx, &dx, &snap_x);
+            try_snap((lo + hi) / 2, k, &bx, &dx, &snap_x);
+        }
+    }
+    onto_curve(it, it->yaw + dx, mid, up);
+    it->width = width_for(it->curved, drag_angle, it->distance);
+    keep_in_bounds(it);
+}
+
+/** Item [i] tilted [degrees] more (+: its top away); curved, the rest of its row with it (curved,
+ * on its curve), all about its edge nearer the eyes' level (its middle, across it), so the row keeps
+ * its gap to the one it's over or under, and its gaps across (each as wide to the eye). How many. */
+static int tilt_row(int i, float degrees) {
+    Item *it = &items[i];
+    if (!it->curved) {
+        it->tilt = clampf(it->tilt + degrees, -MAX_TURN, MAX_TURN);
+        return 1;
+    }
+    Profile f;
+    float mid[2], up[2], hinge[2], hh0 = degrees_tall(it) / 2;
+    profile_of(it, it->yaw, &f);
+    line_of(&f, mid, up);
+    int side = it->pitch > hh0 ? -1 : it->pitch < -hh0 ? 1 : 0; // the hinge: its bottom, top or middle
+    memcpy(hinge, side < 0 ? f.bottom : side > 0 ? f.top : mid, sizeof hinge);
+    float w = atan2f(-up[0], up[1]) * DEG, to = clampf(w - degrees, it->pitch + home - MAX_TURN, it->pitch + home + MAX_TURN) / DEG;
+    float up2[2] = {-sinf(to), cosf(to)}, far = hypotf(hinge[0], hinge[1]);
+    int row[MAX_ITEMS], n = 0;
+    for (int k = 0; k < item_count; k++) {
+        if (items[k].dormant || !items[k].curved) continue;
+        Profile g;
+        float m[2], u[2];
+        profile_of(&items[k], items[k].yaw, &g);
+        line_of(&g, m, u);
+        float off = (m[0] - hinge[0]) * up[1] - (m[1] - hinge[1]) * up[0];
+        if (k == i || (fabsf(u[0] * up[1] - u[1] * up[0]) < 0.01f && fabsf(off) < 0.005f * far)) row[n++] = k;
+    }
+    // Each as wide round the eyes as it was (its sides where they were), so a little bigger or smaller,
+    // its edge on the hinge's side as far along the line as it was.
+    for (int j = 0; j < n; j++) {
+        Item *k = &items[row[j]];
+        Profile g;
+        float m[2], u[2], m2[2], scale = 1;
+        profile_of(k, k->yaw, &g);
+        line_of(&g, m, u);
+        float hh = hypotf(g.top[0] - g.bottom[0], g.top[1] - g.bottom[1]) / 2;
+        float edge = (m[0] - hinge[0]) * up[0] + (m[1] - hinge[1]) * up[1] + (float)side * hh;
+        for (int pass = 0; pass < 4; pass++) {
+            float s = edge - (float)side * hh * scale;
+            m2[0] = hinge[0] + s * up2[0], m2[1] = hinge[1] + s * up2[1], scale = m2[0] / m[0];
+        }
+        k->width *= scale;
+        onto_curve(k, k->yaw, m2, up2);
+    }
+    touch();
+    return n;
+}
+
+/** Everything curved round the eyes, onto item [i]'s curve: [i] facing the eyes where it is, then
+ * the rest at its distance, nearest it first, each snapped (4 degrees at most) as if moved there,
+ * onto what's done; then each again onto all the rest. */
+static void curve_all(int i) {
+    unsigned char done[MAX_ITEMS] = {0};
+    int order[MAX_ITEMS], n = 0;
+    float far = items[i].distance;
+    for (int k = 0; k < item_count; k++) {
+        Item *it = &items[k];
+        float a = angle_wide(it);
+        it->curved = 1, it->turn = it->roll = 0, it->tilt = k == i ? 0 : it->tilt;
+        it->width = width_for(1, a, it->distance);
+        if (k != i && !it->dormant) order[n++] = k;
+    }
+    for (int a = 0; a < n; a++) // nearest first
+        for (int b = a + 1; b < n; b++) {
+            const Item *x = &items[order[a]], *y = &items[order[b]];
+            if (hypotf(wrap(y->yaw - items[i].yaw), y->pitch - items[i].pitch) < hypotf(wrap(x->yaw - items[i].yaw), x->pitch - items[i].pitch)) {
+                int t = order[a];
+                order[a] = order[b], order[b] = t;
+            }
+        }
+    // Twice round: the second time each against all the rest, so a row's first lines up with its later ones.
+    done[i] = 1, tidying = 1;
+    for (int pass = 0; pass < 2; pass++)
+        for (int a = 0; a < n; a++) {
+            Item *it = &items[order[a]];
+            drag_angle = angle_wide(it), drag_far = far;
+            snap_move(order[a], done, 4);
+            done[order[a]] = 1;
+        }
+    snap_x = snap_y = -1, tidying = 0;
+    touch();
+    char t[128];
+    snprintf(t, sizeof t, "Everything curved round you, %.2f m away: rows line up and tilt as one", far);
+    app_toast(t);
+}
+
+/** The display being drawn across empty space (the metaspace), as an item, [wide] by [tall] degrees
+ * (a degree of yaw is shorter away from the horizon); 0 while it's too small. */
+static int drawn(Item *out, float *wide, float *tall) {
+    float dyaw = wrap(cursor_yaw - draw_yaw0), h = fabsf(cursor_pitch - draw_pitch0);
+    float w = fabsf(dyaw) * cosf(((draw_pitch0 + cursor_pitch) / 2 + home) / DEG);
+    if (wide) *wide = w, *tall = h;
+    memset(out, 0, sizeof *out);
+    out->kind = WINDOW, out->empty = out->vacant = 1, out->brightness = 1, out->light = -1, out->curved = 1;
+    out->yaw = wrap(draw_yaw0 + dyaw / 2), out->pitch = (draw_pitch0 + cursor_pitch) / 2, out->distance = draw_distance;
+    out->width = width_for(1, fmaxf(w, 0.5f) / DEG, draw_distance);
+    out->shape = out->width / (2 * draw_distance * tanf(fmaxf(h, 0.5f) / 2 / DEG));
+    return w >= MIN_DEGREES && h >= MIN_DEGREES / 2;
+}
+
+/** The edge of item [it] the real cursor at [x], [y] is against (a few pixels in counts: it's put
+ * back there when it goes over), if Hyprland has nothing beyond it; else -1. */
+static int pinned_edge(const Item *it, int x, int y) {
+    const HyprMonitor *m = monitor_named(output_of(it));
+    int edge = x <= it->x + 3 ? LEFT : x >= it->x + it->w - 4 ? RIGHT : y <= it->y + 3 ? TOP : y >= it->y + it->h - 4 ? BOTTOM : -1;
+    return edge >= 0 && m && next_to(m, edge) && !strstr(monitor_next_to(m, edge), "XREAL") ? -1 : edge;
+}
+
+// A window dragged against an edge with nothing beyond: which, since when.
+static int drag_edge_item = -1, drag_edge_side = -1;
+static uint64_t drag_edge_since;
+
+/** A window being dragged, the real cursor at [x], [y] against [edge] of item [i] (-1: none): held
+ * there DRAG_OUT_NS, an empty display is made beside that edge on the item's wall, and the cursor (the
+ * window with it) goes onto it once it's open, to be let go there. Onto the item that way, if there
+ * is one. */
+static void drag_out(int i, int edge, int x, int y) {
+    uint64_t now = now_ns();
+    if (!window_dragged || edge < 0 || i != drag_edge_item || edge != drag_edge_side) {
+        int on = window_dragged && edge >= 0;
+        drag_edge_item = on ? i : -1, drag_edge_side = on ? edge : -1, drag_edge_since = now;
+        return;
+    }
+    for (int k = 0; k < item_count; k++)
+        if (items[k].jump_in == 2 && !items[k].reachable) return; // one being made
+    if (now - drag_edge_since < DRAG_OUT_NS) return;
+    drag_edge_item = -1;
+    Item *from = &items[i];
+    float along = edge <= RIGHT ? ((float)(y - from->y) + 0.5f) / (float)from->h : ((float)(x - from->x) + 0.5f) / (float)from->w;
+    along = clampf(along, 0.05f, 0.95f);
+    if (cross(i, edge, along)) return;
+    Item *it = add_item(WINDOW, "", NULL);
+    if (!it) return;
+    from = &items[i];
+    it->empty = 1;
+    snprintf(it->name, sizeof it->name, "Empty");
+    // As tall as the item it came off: beside it on its curve a snap's gap away, or a row of its own
+    // over or under it, a bar's room away, facing the eyes (as moved ones snap).
+    Profile f;
+    float mid[2], up[2];
+    profile_of(from, from->yaw, &f);
+    line_of(&f, mid, up);
+    float hh = fmaxf(0.05f, hypotf(f.top[0] - f.bottom[0], f.top[1] - f.bottom[1]) / 2), yaw = from->yaw + (f.lo + f.hi) / 2;
+    if (edge == TOP || edge == BOTTOM) {
+        int dir = edge == TOP ? 1 : -1;
+        const float *rim = dir > 0 ? f.top : f.bottom;
+        float at = (pitch_at(rim) + (float)dir * SNAP_GAP_BELOW + home) / DEG, rim2[2] = {rim[0], rim[0] * tanf(at)};
+        facing_off(rim2, hh, dir, mid, up);
+    }
+    it->width = 2 * hh * aspect_of(it);
+    float half = (it->curved ? it->width / 2 / mid[0] : atanf(it->width / 2 / mid[0])) * DEG;
+    if (edge == LEFT) yaw = from->yaw + f.lo - SNAP_GAP - half;
+    else if (edge == RIGHT) yaw = from->yaw + f.hi + SNAP_GAP + half;
+    onto_curve(it, yaw, mid, up);
+    // In from the side it came, where it left the other.
+    it->jump_in = 2;
+    it->jump_u = edge == LEFT ? 0.95f : edge == RIGHT ? 0.05f : along, it->jump_v = edge == TOP ? 0.95f : edge == BOTTOM ? 0.05f : along;
+    touch();
+    printf("drag out: an empty display %s %s\n", edge == LEFT ? "left of" : edge == RIGHT ? "right of" : edge == TOP ? "over" : "under", from->key);
+    app_toast("A display for the window you're dragging: let it go there");
+}
+
 /** Use: follows the real cursor onto items, across their edges, and back off xdesk's output. */
 static void follow_real_cursor(void) {
     if (mode != USE || !layout_ok || !cursor_ok) return;
@@ -1225,6 +1844,22 @@ static void follow_real_cursor(void) {
         }
         focus_item = -1;
     }
+    // The metaspace: pushed on past an edge with nothing next to it (edges.h): into the space there.
+    char strip_out[32];
+    int strip_edge;
+    float strip_along, strip_push;
+    int on_strip = metaspace && edges_ready && edges_on(strip_out, sizeof strip_out, &strip_edge, &strip_along, &strip_push);
+    // Hyprland tells no one how the mouse moves while it drags a window: a push seen, and none is.
+    if (on_strip && strip_push > 0 && window_dragged) window_dragged = 0, printf("the window let go (the mouse pushes on an edge)\n");
+    if (on_strip && strip_push >= PUSH_PIXELS) {
+        int i = item_on_output(strip_out);
+        // Not sideways off a bar: a throw into its corners is for its widgets.
+        if (i >= 0 && strip_edge <= RIGHT && strip_along * (float)items[i].h < (float)items[i].bar) i = -1;
+        if (i >= 0) {
+            enter_space(i, strip_edge, strip_along);
+            return;
+        }
+    }
     int in = -1;
     for (int i = 0; i < item_count && in < 0; i++)
         if (items[i].reachable && !items[i].dormant && rect_has(&items[i], x, y)) in = i;
@@ -1239,9 +1874,17 @@ static void follow_real_cursor(void) {
             else if (x >= it->x + it->w - 1 && prev_x < it->x + it->w - 1 && !in_bar) edge = RIGHT;
             else if (y <= it->y && prev_y > it->y) edge = TOP;
             else if (y >= it->y + it->h - 1 && prev_y < it->y + it->h - 1) edge = BOTTOM;
-            if (edge >= 0 && cross(in, edge, edge == LEFT || edge == RIGHT ? desk_v : desk_u)) return;
+            // With the metaspace the cursor goes across through the space, but a window being dragged
+            // goes with it, so it's taken straight across.
+            if (edge >= 0 && (!metaspace || window_dragged) && cross(in, edge, edge == LEFT || edge == RIGHT ? desk_v : desk_u)) return;
+            // No strips to push on (the compositor has none): off the edge is into the space, at once.
+            if (edge >= 0 && metaspace && !edges_ready && !window_dragged && !(edge == TOP && it->bar)) {
+                enter_space(in, edge, edge == LEFT || edge == RIGHT ? desk_v : desk_u);
+                return;
+            }
         }
         prev_x = x, prev_y = y, prev_ok = 1;
+        if (metaspace) drag_out(in, pinned_edge(it, x, y), x, y);
         float cu, cv;
         int over = covering(in, desk_u, desk_v, &cu, &cv);
         if (over >= 0) {
@@ -1270,7 +1913,20 @@ static void follow_real_cursor(void) {
                 if (over[k] > over[edge]) edge = k;
             float along = edge <= RIGHT ? ((float)(y - it->y) + 0.5f) / (float)it->h : ((float)(x - it->x) + 0.5f) / (float)it->w;
             int in_bar = edge <= RIGHT && y < it->y + it->bar;
-            if (in_bar || !cross(desk_item, edge, along)) {
+            if (in_bar || ((metaspace && !window_dragged) || !cross(desk_item, edge, along))) {
+                // A window dragged that way: held against the edge, a display is made for it there.
+                if (metaspace && window_dragged && !in_bar) drag_out(desk_item, edge, x, y);
+                // The metaspace: pushed on far enough (each push onto xdesk's output added up), into
+                // the space there.
+                else if (metaspace && !in_bar) {
+                    trap_push = (now - trap_push_at < PUSH_RESET_NS ? trap_push : 0) + (float)over[edge];
+                    trap_push_at = now, trap_edge = edge, trap_along = along;
+                    if (trap_push >= PUSH_PIXELS) {
+                        trap_push = 0;
+                        enter_space(desk_item, edge, along);
+                        return;
+                    }
+                }
                 // Nothing that way: back just inside.
                 float u = edge == LEFT ? 0 : edge == RIGHT ? 1 : clampf(along, 0, 1), v = edge == TOP ? 0 : edge == BOTTOM ? 1 : clampf(along, 0, 1);
                 send_cursor(desk_item, u, v);
@@ -1286,14 +1942,19 @@ static void follow_real_cursor(void) {
     desk_item = -1, prev_ok = 0; // on a monitor that isn't in the space
 }
 
-static void enter_arrange(const char *why) {
-    if (mode == ARRANGE) return;
+/** The mouse to xdesk: its own cursor, in the world at [at] (where the viewer looks, if that's out of
+ * view); the real one locked under its window on the glasses' output. */
+static void take_mouse(const float *at, const char *why) {
     mode = ARRANGE;
     drag = NONE, menu_rows = 0;
-    float d[3], x, y;
-    if (!desk_dir(d)) gaze(d);
+    // As fast as the real cursor went on the item it was on (Hyprland's acceleration and all: the
+    // mouse's own motion, app_init's hint); else a glasses pixel per pixel.
+    space_rate = 0;
+    if (desk_item >= 0 && desk_item < item_count && items[desk_item].w > 0) space_rate = degrees_wide(&items[desk_item]) / (float)items[desk_item].w;
+    float d[3] = {at[0], at[1], at[2]}, x, y;
+    if (in_meta) into_view(d, 40); // off an edge out of view: from the picture's edge nearest it
+    else if (!project(d, &x, &y)) gaze(d);
     set_cursor_dir(d);
-    if (!project(d, &x, &y)) gaze(d), set_cursor_dir(d);
     // The keyboard to xdesk's own window at once: the cursor put under it alone moves the keyboard
     // only once the mouse moves.
     const HyprWindow *own = NULL;
@@ -1310,10 +1971,58 @@ static void enter_arrange(const char *why) {
     printf("arrange (%s)\n", why);
 }
 
+static void enter_arrange(const char *why) {
+    if (mode == ARRANGE) {
+        // In the metaspace: arranging from here, with its keys.
+        if (in_meta) in_meta = 0, printf("arrange (%s)\n", why);
+        return;
+    }
+    float d[3];
+    if (!desk_dir(d)) gaze(d);
+    take_mouse(d, why);
+}
+
+/** Off item [i] through [edge], [along] it (0-1): the cursor into the space just past it, to arrange
+ * by the mouse alone (the metaspace). */
+static void enter_space(int i, int edge, float along) {
+    if (mode != USE || i < 0 || i >= item_count) return;
+    Item *it = &items[i];
+    float u = edge == LEFT ? 0 : edge == RIGHT ? 1 : clampf(along, 0, 1), v = edge == TOP ? 0 : edge == BOTTOM ? 1 : clampf(along, 0, 1);
+    // As far past the edge as the push would have taken the cursor on it.
+    float out = clampf(PUSH_PIXELS * degrees_wide(it) / (float)fmaxf(1, (float)it->w), 0.5f, OUT_DEGREES);
+    float ou = out / degrees_wide(it), ov = out / degrees_tall(it), d[3];
+    point_on(it, u + (edge == LEFT ? -ou : edge == RIGHT ? ou : 0), v + (edge == TOP ? -ov : edge == BOTTOM ? ov : 0), d);
+    norm3(d);
+    in_meta = 1, space_from = i, space_from_u = u, space_from_v = v;
+    take_mouse(d, "off an edge: the metaspace");
+    space_motion(0, 0); // what's under it
+    if (!space_hinted) {
+        space_hinted = 1;
+        app_toast("In the space: drag the bar under an item to move it, a corner to size it; its dot opens its menu · drag across empty "
+                  "space for a new display, Alt+M a virtual monitor · onto an item to use it again");
+    }
+}
+
+/** Back to use: the real cursor onto item [i] at [u], [v] (none if -1). */
+static void use_at(int i, float u, float v) {
+    mode = USE, in_meta = 0;
+    drag = NONE, menu_rows = 0;
+    panel_close();
+    SDL_SetWindowRelativeMouseMode(window, false);
+    if (i >= 0 && i < item_count) send_cursor(i, clampf(u, 0, 1), clampf(v, 0, 1));
+}
+
+/** Out of the metaspace back where the cursor left its item (Esc, or typing). */
+static void back_from_space(void) {
+    if (space_from >= 0 && space_from < item_count && items[space_from].reachable) use_at(space_from, space_from_u, space_from_v);
+    else use_at(nearest_to_gaze(), 0.5f, 0.5f);
+    printf("use (back from the space)\n");
+}
+
 /** Back to use, on the item under the world cursor (or the nearest to it). */
 static void leave_arrange(void) {
     if (mode != ARRANGE) return;
-    mode = USE;
+    mode = USE, in_meta = 0, orienting = -1;
     drag = NONE, menu_rows = 0;
     panel_close();
     SDL_SetWindowRelativeMouseMode(window, false);
@@ -1418,15 +2127,32 @@ static void zoom_reset(void) {
 
 enum { TURN, TILT, ROLL };
 
+static int row_tilted = 1; // how many the last tilt_row tilted
+
 static void orient_toast(const Item *it) {
     char t[128];
-    snprintf(t, sizeof t, "Turned %.0f° · tilted %.0f° · rolled %.0f°   (0: square to you)", it->turn, it->tilt, it->roll);
+    if (it->curved && row_tilted > 1)
+        snprintf(t, sizeof t, "Tilted %.0f° from facing you, with its row (%d)", it->tilt, row_tilted);
+    else if (it->curved)
+        snprintf(t, sizeof t, "Tilted %.0f° from facing you", it->tilt);
+    else
+        snprintf(t, sizeof t, "Turned %.0f° · tilted %.0f° · rolled %.0f°   (0: square to you)", it->turn, it->tilt, it->roll);
     app_toast(t);
 }
 
-/** Item [i] turned on its up, tilted on its right or rolled on its facing by [degrees]. */
+/** Item [i] turned on its up, tilted on its right or rolled on its facing by [degrees]; curved,
+ * only tilted, with its row. */
 static void orient_by(int i, int axis, float degrees) {
     Item *it = &items[i];
+    if (it->curved) {
+        if (axis != TILT) {
+            app_toast("Curved round you, it's only tilted (with its row): make it flat to turn or roll it");
+            return;
+        }
+        row_tilted = tilt_row(i, degrees);
+        orient_toast(it);
+        return;
+    }
     float *a = axis == TURN ? &it->turn : axis == TILT ? &it->tilt : &it->roll;
     *a = axis == ROLL ? wrap(*a + degrees) : clampf(*a + degrees, -MAX_TURN, MAX_TURN);
     if (fabsf(*a) < 0.05f) *a = 0;
@@ -1435,6 +2161,13 @@ static void orient_by(int i, int axis, float degrees) {
 }
 
 static void square_up(int i) {
+    if (items[i].curved) {
+        // Its row with it.
+        row_tilted = tilt_row(i, -items[i].tilt);
+        items[i].tilt = 0;
+        app_toast(row_tilted > 1 ? "Facing you, its row with it" : "Facing you");
+        return;
+    }
     items[i].turn = items[i].tilt = items[i].roll = 0;
     touch();
     app_toast("Square to you");
@@ -1462,6 +2195,7 @@ static void toggle_curve(int i) {
     Item *it = &items[i];
     float a = angle_wide(it);
     it->curved = !it->curved;
+    if (it->curved) it->turn = it->roll = 0; // round the eyes, it's only tilted
     it->width = width_for(it->curved, a, it->distance);
     keep_in_bounds(it);
     touch();
@@ -1548,7 +2282,7 @@ static void place_new(Item *it) {
             it->distance = fminf(it->distance, clampf(items[i].distance * 0.85f, MIN_DISTANCE, MAX_DISTANCE));
     }
     float per_degree = (float)view_w / (2 * atanf(app_tan_x() * zoom) * DEG);
-    it->width = width_for(0, clampf((float)it->px_w / per_degree, MIN_DEGREES, 100) / DEG, it->distance);
+    it->width = width_for(it->curved, clampf((float)it->px_w / per_degree, MIN_DEGREES, 100) / DEG, it->distance);
     touch();
 }
 
@@ -1577,7 +2311,7 @@ static void toggle_window(void) {
     if (!it) return;
     sanitize(it->cls);
     give_display(it, w);
-    it->jump_in = mode == USE;
+    it->jump_in = mode == USE, it->jump_u = it->jump_v = 0.5f;
     place_new(it);
     char t[200];
     snprintf(t, sizeof t, "In the space on a display of its own: %.80s", w->title);
@@ -1679,8 +2413,11 @@ static void resize_to(const float *d) {
     }
     float cx = drag_sx ? drag_fx + (float)drag_sx * w / 2 : 0, cy = drag_sy ? drag_fy + (float)drag_sy * h / 2 : 0, c[3];
     surface_point(&drag_frame, cx, cy, c, NULL);
+    float far = sqrtf(dot3(c, c)), slope = it->pitch + home - it->tilt;
     norm3(c);
     it->width = w, it->yaw = yaw_of(c), it->pitch = clampf(pitch_of(c), -MAX_PITCH, MAX_PITCH);
+    // Curved, its middle stays on its curve, as tilted against the level as it was (its row's).
+    if (it->curved) it->distance = clampf(far, MIN_DISTANCE, MAX_DISTANCE), it->tilt = clampf(it->pitch + home - slope, -MAX_TURN, MAX_TURN);
     touch();
 }
 
@@ -1710,21 +2447,38 @@ static void space_motion(float dx, float dy) {
     float d[3], x, y;
     cursor_dir(d);
     if (drag == NONE && !project(d, &x, &y)) {
-        gaze(d); // lost out of view: it starts again where the viewer looks
+        // Lost out of view: it starts again where the viewer looks (in the metaspace, at the edge of
+        // the picture nearest it, so it doesn't land on whatever is looked at).
+        if (in_meta) into_view(d, 40);
+        else gaze(d);
         set_cursor_dir(d);
     }
-    float per_px = 2 * atanf(app_tan_x()) * DEG / (float)view_w;
+    float per_px = space_rate > 0 ? space_rate : 2 * atanf(app_tan_x()) * DEG / (float)view_w;
     float stretch = 1 / fmaxf(0.2f, cosf((cursor_pitch + home) / DEG)); // a degree of yaw is shorter away from the horizon
     float was_yaw = cursor_yaw, was_pitch = cursor_pitch;
     cursor_yaw = wrap(cursor_yaw + dx * per_px * stretch);
     cursor_pitch = clampf(cursor_pitch - dy * per_px, -MAX_PITCH, MAX_PITCH);
     drag_px += sqrtf(dx * dx + dy * dy);
     cursor_dir(d);
-    if (drag == PRESS && drag_px > DRAG_PIXELS) drag = MOVE;
+    if (drag == PRESS && drag_px > DRAG_PIXELS) {
+        drag = MOVE;
+        drag_angle = angle_wide(&items[drag_item]), drag_far = items[drag_item].distance;
+    }
     if (drag == MOVE) {
         Item *it = &items[drag_item];
         it->yaw = wrap(cursor_yaw + offset_yaw), it->pitch = clampf(cursor_pitch + offset_pitch, -MAX_PITCH, MAX_PITCH);
+        snap_x = snap_y = -1;
+        if (!(SDL_GetModState() & SDL_KMOD_SHIFT)) snap_move(drag_item, NULL, SNAP_DEGREES / zoom); // Shift: placed freely
         touch();
+    } else if (drag == ORIENT) {
+        // Its bar dragged across turns it (its front goes the way the cursor does), up and down tilts it
+        // (curved, with its row).
+        Item *it = &items[drag_item];
+        if (!it->curved) it->turn = clampf(it->turn + 1.5f * wrap(cursor_yaw - was_yaw), -MAX_TURN, MAX_TURN);
+        row_tilted = tilt_row(drag_item, 1.5f * (cursor_pitch - was_pitch));
+        touch();
+    } else if (drag == DRAW) {
+        // drawn from the cursor (drawn())
     } else if (drag == RESIZE) {
         resize_to(d);
     } else if (drag == MOVE_ALL) {
@@ -1735,10 +2489,25 @@ static void space_motion(float dx, float dy) {
         panel_item.yaw = wrap(cursor_yaw + offset_yaw), panel_item.pitch = clampf(cursor_pitch + offset_pitch, -MAX_PITCH, MAX_PITCH);
     } else if (panel_at(d)) {
         hover = -1, hover_corner = hover_side = -1; // the panel is over whatever is behind it
+    } else if (in_meta) {
+        space_hover(d);
     } else {
         hover = item_at(d, &hover_corner, &hover_side, NULL, NULL);
     }
     find_menu_hover(d);
+    // The metaspace: onto an item (and not onto a handle of one), and it's in use there.
+    if (in_meta && drag == NONE && !menu_rows && !panel_kind && hover < 0) {
+        int corner, side;
+        float u, v;
+        int i = item_at(d, &corner, &side, &u, &v);
+        if (i >= 0 && items[i].reachable && corner < 0 && side < 0) {
+            float mu = BACK_DEGREES / degrees_wide(&items[i]), mv = BACK_DEGREES / degrees_tall(&items[i]);
+            if (u > mu && u < 1 - mu && v > mv && v < 1 - mv) {
+                printf("use (onto %s from the space)\n", items[i].key);
+                use_at(i, u, v);
+            }
+        }
+    }
 }
 
 static void add_row(const char *text, int action, int value) {
@@ -1803,6 +2572,15 @@ static void open_menu(int i, int page) {
         add_row(t, M_PAGE, PAGE_BRIGHTNESS);
         snprintf(t, sizeof t, "%s  Curved around you", it->curved ? "●" : "○");
         add_row(t, M_CURVE, 0);
+        if (in_meta && it->curved) {
+            snprintf(t, sizeof t, "%s  Its bar tilts its row   <span foreground='#a8b0c0'>drag up and down</span>", orienting == i ? "●" : "○");
+            add_row(t, M_ORIENT, 0);
+        } else if (in_meta) {
+            snprintf(t, sizeof t, "%s  Its bar turns and tilts it   <span foreground='#a8b0c0'>drag across: turn · up and down: tilt</span>",
+                     orienting == i ? "●" : "○");
+            add_row(t, M_ORIENT, 0);
+        }
+        add_row("Everything on this one's curve   <span foreground='#a8b0c0'>rows line up and tilt as one</span>", M_WALL, 0);
         if (it->turn != 0 || it->tilt != 0 || it->roll != 0) {
             snprintf(t, sizeof t, "Square to you  <span foreground='#a8b0c0'>(turned %.0f°, tilted %.0f°, rolled %.0f°)</span>", it->turn, it->tilt,
                      it->roll);
@@ -1886,6 +2664,13 @@ static void menu_do(int k) {
         break;
     case M_CURVE: toggle_curve(i); break;
     case M_SQUARE: square_up(i); break;
+    case M_WALL: curve_all(i); break;
+    case M_ORIENT:
+        orienting = orienting == i ? -1 : i;
+        app_toast(orienting != i            ? "Its bar moves it again"
+                  : items[i].curved ? "Its bar tilts its row now: drag it up and down"
+                                    : "Its bar turns and tilts it now: drag it across or up and down");
+        break;
     case M_OUT: take_out(i); break;
     case M_BRIGHTNESS:
         set_brightness(it, (float)menu[k].value * BRIGHTNESS_STEP);
@@ -1907,6 +2692,8 @@ static void space_press(int button) {
                 slide_motion();
             } else {
                 menu_do(menu_hover);
+                // The metaspace: back by the handles it was opened from, not dropped onto the item.
+                if (in_meta && !menu_rows) set_cursor_dir(menu_anchor), space_motion(0, 0);
             }
             return;
         }
@@ -1916,6 +2703,37 @@ static void space_press(int button) {
     if (panel_at(d)) {
         if (button == SDL_BUTTON_LEFT) panel_press();
         return;
+    }
+    if (in_meta) {
+        // The metaspace: an item's dot opens its menu, its bar moves it (or turns and tilts it), a
+        // corner sizes it (below); a drag across empty space draws a new display.
+        space_hover(d);
+        int on = dot_hover >= 0 ? dot_hover : bar_hover;
+        if (on >= 0 && (dot_hover >= 0 || button == SDL_BUTTON_RIGHT)) {
+            open_menu(on, PAGE_MAIN);
+            return;
+        }
+        if (button != SDL_BUTTON_LEFT) return;
+        if (bar_hover >= 0) {
+            Item *it = &items[bar_hover];
+            drag_item = bar_hover, drag_px = 0;
+            offset_yaw = wrap(it->yaw - cursor_yaw), offset_pitch = it->pitch - cursor_pitch;
+            drag = orienting == bar_hover ? ORIENT : PRESS;
+            return;
+        }
+        if (hover < 0) {
+            // As far away as the item nearest where it starts, else the usual.
+            float best = -2;
+            draw_distance = DEFAULT_DISTANCE;
+            for (int k = 0; k < item_count; k++) {
+                float c[3];
+                if (items[k].dormant) continue;
+                direction(items[k].yaw, items[k].pitch, c);
+                if (dot3(c, d) > best) best = dot3(c, d), draw_distance = items[k].distance;
+            }
+            draw_yaw0 = cursor_yaw, draw_pitch0 = cursor_pitch, drag = DRAW, drag_item = -1, drag_px = 0;
+            return;
+        }
     }
     hover = item_at(d, &hover_corner, &hover_side, &u, &v);
     if (button == SDL_BUTTON_RIGHT) {
@@ -1957,8 +2775,30 @@ static void space_release(int button) {
         return;
     }
     if (was == PANEL_MOVE || was == MOVE_ALL) return;
+    snap_x = snap_y = -1;
+    if (was == DRAW) {
+        // A new empty display, as drawn: the settings' height in pixels for a window's, as wide as drawn.
+        Item band, *it;
+        if (!drawn(&band, NULL, NULL) || !(it = add_item(WINDOW, "", NULL))) return;
+        it->empty = 1, it->free_shape = 1;
+        snprintf(it->name, sizeof it->name, "Empty");
+        it->yaw = band.yaw, it->pitch = clampf(band.pitch, -MAX_PITCH, MAX_PITCH), it->distance = band.distance;
+        it->width = width_for(it->curved, angle_wide(&band), band.distance);
+        it->px_h = round_to(clampf((float)new_window.h, 240, 4320), PIXEL_STEP);
+        it->px_w = round_to(clampf((float)it->px_h * band.shape, 320, 7680), PIXEL_STEP);
+        it->scale = clean_scale(it->px_w, it->px_h, new_window.scale);
+        touch();
+        char t[200];
+        snprintf(t, sizeof t, "An empty display, %d × %d at %.4g×: put the cursor on it and open an app", it->px_w, it->px_h, it->scale);
+        app_toast(t);
+        return;
+    }
     if (drag_item < 0 || drag_item >= item_count) return;
     Item *it = &items[drag_item];
+    if (was == ORIENT) {
+        orient_toast(it);
+        return;
+    }
     if (was == PRESS) {
         // Twice on the same item: use it, there.
         uint64_t now = now_ns();
@@ -2055,6 +2895,7 @@ static void escape(void) {
     if (menu_rows) menu_rows = 0;
     else if (drag != NONE) drag = NONE;
     else if (panel_kind) panel_close();
+    else if (in_meta) back_from_space();
     else leave_arrange();
 }
 
@@ -2067,7 +2908,21 @@ static int arrange_input(const SDL_Event *e) {
         return 1;
     }
     Binding b;
-    if (!keys_from_event(e, &b)) return !key;
+    int bound = keys_from_event(e, &b);
+    // The metaspace is the mouse's: typing goes back where the cursor came from (that key lost), for
+    // the ones after it. The keys from any window work here (Alt+Q: arranging, with its keys), and
+    // arranging's keys held with Alt or Ctrl (Alt+M: a virtual monitor, Alt+A: an empty display).
+    if (in_meta && key && !panel_kind) {
+        SDL_Keycode k = e->key.key;
+        int modifier = k == SDLK_LSHIFT || k == SDLK_RSHIFT || k == SDLK_LCTRL || k == SDLK_RCTRL || k == SDLK_LALT || k == SDLK_RALT ||
+                       k == SDLK_LGUI || k == SDLK_RGUI;
+        int held_key = bound && (b.mods & (MOD_ALT | MOD_CTRL)) && keys_match(&b, 0) != K_COUNT;
+        if (!modifier && !held_key && !(bound && keys_match(&b, 1) != K_COUNT)) {
+            if (!repeat) back_from_space();
+            return 1;
+        }
+    }
+    if (!bound) return !key;
     float amount = 1;
     if (e->type == SDL_EVENT_MOUSE_WHEEL) {
         float d[3];
@@ -2076,6 +2931,11 @@ static int arrange_input(const SDL_Event *e) {
         amount = fabsf(e->wheel.y != 0 ? e->wheel.y : e->wheel.x);
         if (menu_rows && menu_hover >= 0 && menu[menu_hover].action == M_SLIDER && !b.mods) {
             slide_step(b.trigger == TRIG_WHEEL_UP);
+            return 1;
+        }
+        // The metaspace: the wheel over an item's bar, dot or corner brings it nearer or pushes it away.
+        if (in_meta && !b.mods) {
+            if (hover >= 0 && !menu_rows) distance_by(hover, b.trigger == TRIG_WHEEL_UP ? amount : -amount);
             return 1;
         }
     }
@@ -2123,7 +2983,7 @@ int app_event(const SDL_Event *e) {
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         // Arranging without the lock (Hyprland refused it): the cursor went off onto a monitor.
         if (mode == ARRANGE && !SDL_GetWindowRelativeMouseMode(window)) {
-            mode = USE, desk_item = -1, menu_rows = 0, drag = NONE;
+            mode = USE, in_meta = 0, desk_item = -1, menu_rows = 0, drag = NONE;
             panel_close();
         }
         return 1;
@@ -2171,7 +3031,7 @@ static void cycle_filter(void);
 static void run_command(const char *c) {
     if (!strcmp(c, "arrange") || !strcmp(c, "space")) {
         // Alt+Q: into arranging, or out of it onto what the cursor points at.
-        if (mode == USE) enter_arrange("asked");
+        if (mode == USE || in_meta) enter_arrange("asked");
         else leave_arrange();
     } else if (!strcmp(c, "add-window")) {
         toggle_window();
@@ -2330,7 +3190,8 @@ static const char *QUAD_VERTEX =
 // cursor, a white disc with a dark rim. 4: an empty display, black with a rounded white line inside
 // its edge (tint: its width over its height, then the line's width, the corners' radius and how far
 // in, as fractions of its height). 5: a disc of the tint's colour. 6: a line, the tint's colour, its
-// long edges (v 0 and 1) smoothed. Everything comes out premultiplied.
+// long edges (v 0 and 1) smoothed. 7: a pill (a bar with round ends) of the tint's colour, along u,
+// [bgr] times as long as it's thick. Everything comes out premultiplied.
 static const char *QUAD_FRAGMENT =
     "#version 300 es\n"
     "precision highp float;\n"
@@ -2363,6 +3224,12 @@ static const char *QUAD_FRAGMENT =
     "  } else if (mode == 6) {\n"
     "    float r = abs(uv.y * 2.0 - 1.0);\n"
     "    float a = (1.0 - smoothstep(1.0 - 2.0 * fwidth(r), 1.0, r)) * tint.a;\n"
+    "    color = vec4(tint.rgb * a, a);\n"
+    "  } else if (mode == 7) {\n"
+    "    vec2 p = (uv - 0.5) * vec2(bgr, 1.0);\n"
+    "    float d = length(vec2(max(abs(p.x) - (bgr * 0.5 - 0.5), 0.0), p.y)) - 0.5;\n"
+    "    float w = fwidth(d);\n"
+    "    float a = (1.0 - smoothstep(-w, w, d)) * tint.a;\n"
     "    color = vec4(tint.rgb * a, a);\n"
     "  } else {\n"
     "    float r = length(uv * 2.0 - 1.0);\n"
@@ -2581,12 +3448,71 @@ static void draw_surface(const float *mvp, const Item *it, float grow, int mode_
 }
 
 /** The part of surface [s] from [x0] to [x1] across and [y0] to [y1] up (metres from its centre,
- * along the curve if curved; past its edges too), as one flat quad: short enough not to need more. */
-static void draw_patch(const float *mvp, const Surface *s, float x0, float x1, float y0, float y1, const float *tint) {
+ * along the curve if curved; past its edges too), as one flat quad, short enough not to need more,
+ * drawn in [mode_] (the quad shader's) with [param] as its bgr; its u runs across, or up if [upright]. */
+static void draw_shape(const float *mvp, const Surface *s, float x0, float x1, float y0, float y1, int upright, int mode_, const float *tint,
+                       float param) {
     float q[4][3];
-    surface_point(s, x0, y1, q[0], NULL), surface_point(s, x1, y1, q[1], NULL);
-    surface_point(s, x0, y0, q[2], NULL), surface_point(s, x1, y0, q[3], NULL);
-    draw_quad(mvp, q, 1, tint, 0);
+    if (upright) {
+        surface_point(s, x0, y0, q[0], NULL), surface_point(s, x0, y1, q[1], NULL);
+        surface_point(s, x1, y0, q[2], NULL), surface_point(s, x1, y1, q[3], NULL);
+    } else {
+        surface_point(s, x0, y1, q[0], NULL), surface_point(s, x1, y1, q[1], NULL);
+        surface_point(s, x0, y0, q[2], NULL), surface_point(s, x1, y0, q[3], NULL);
+    }
+    draw_quad(mvp, q, mode_, tint, param);
+}
+
+/** A flat colour on that part of surface [s]. */
+static void draw_patch(const float *mvp, const Surface *s, float x0, float x1, float y0, float y1, const float *tint) {
+    draw_shape(mvp, s, x0, x1, y0, y1, 0, 1, tint, 0);
+}
+
+/** A pill on surface [s] centred at [cx], [cy], [half_len] long each way (up, if [upright]) and
+ * [half_thick] thick. */
+static void draw_pill(const float *mvp, const Surface *s, float cx, float cy, float half_len, float half_thick, int upright, const float *tint) {
+    if (upright) draw_shape(mvp, s, cx - half_thick, cx + half_thick, cy - half_len, cy + half_len, 1, 7, tint, half_len / half_thick);
+    else draw_shape(mvp, s, cx - half_len, cx + half_len, cy - half_thick, cy + half_thick, 0, 7, tint, half_len / half_thick);
+}
+
+/** Item [i]'s bar and dot (the metaspace's), as much of them as its bar_alpha. */
+static void draw_handles(const float *mvp, int i) {
+    const Item *it = &items[i];
+    float a = it->bar_alpha;
+    if (a < 0.01f || it->dormant) return;
+    static const float GREY[3] = {0.6f, 0.63f, 0.68f}, LIT[3] = {0.93f, 0.95f, 0.98f}, TURNING[3] = {0.96f, 0.69f, 0.25f};
+    Surface s;
+    Handles h;
+    surface_of(it, &s);
+    handles_of(it, &s, &h);
+    int held = mode == ARRANGE && drag_item == i && (drag == MOVE || drag == PRESS || drag == ORIENT);
+    const float *c = orienting == i ? TURNING : held ? ACCENT : bar_hover == i ? LIT : GREY;
+    float bar[4] = {c[0], c[1], c[2], a * 0.9f};
+    draw_pill(mvp, &s, h.bx, h.by, h.bhw, h.bhh, 0, bar);
+    // The dot, with three dark ones in it: its menu.
+    const float *dc = menu_rows && menu_item == i ? ACCENT : dot_hover == i ? LIT : GREY;
+    float dot[4] = {dc[0], dc[1], dc[2], a * 0.9f}, dark[4] = {0.07f, 0.08f, 0.1f, a * 0.9f};
+    draw_shape(mvp, &s, h.dx - h.dr, h.dx + h.dr, h.dy - h.dr, h.dy + h.dr, 0, 5, dot, 0);
+    for (int k = -1; k <= 1; k++) {
+        float x = h.dx + (float)k * 0.28f * h.deg, r = 0.085f * h.deg;
+        draw_shape(mvp, &s, x - r, x + r, h.dy - r, h.dy + r, 0, 5, dark, 0);
+    }
+}
+
+/** The mouse pushing on past item [it]'s [edge] (the metaspace): a light just outside it there,
+ * brighter and thicker as [f] goes to 1, where the cursor goes through. */
+static void draw_push(const float *mvp, const Item *it, int edge, float along, float f) {
+    Surface s;
+    surface_of(it, &s);
+    float deg = it->distance * tanf(1 / DEG) / zoom, t = (0.12f + 0.18f * f) * deg, gap = 0.15f * deg;
+    float tint[4] = {ACCENT[0], ACCENT[1], ACCENT[2], 0.35f + 0.6f * f};
+    if (edge <= RIGHT) {
+        float half = fminf(0.2f * s.hh, 4 * deg), y = clampf((0.5f - along) * 2 * s.hh, -s.hh + half, s.hh - half);
+        draw_pill(mvp, &s, (edge == RIGHT ? 1 : -1) * (s.hw + gap + t), y, half, t, 1, tint);
+    } else {
+        float half = fminf(0.2f * s.hw, 4 * deg), x = clampf((along - 0.5f) * 2 * s.hw, -s.hw + half, s.hw - half);
+        draw_pill(mvp, &s, x, (edge == TOP ? 1 : -1) * (s.hh + gap + t), half, t, 0, tint);
+    }
 }
 
 /** Label [l] on surface [s], centred [y] metres up from its middle, [per_px] metres a label pixel. */
@@ -2755,7 +3681,7 @@ static void cycle_filter(void) {
 // where each one was, in its pixels, for the cursor's ray to find. Drag it by anywhere else.
 
 enum { H_CLOSE = 1, H_CHIP, H_RESET, H_RESET_ALL, H_OPEN, H_OVER, H_DELETE, H_YES, H_NO, H_NEW, H_NAME_SAVE, H_NAME_CANCEL,
-       H_PLACE, H_RES, H_SCALE, H_CLOSE_APPS, H_DIM };
+       H_PLACE, H_RES, H_SCALE, H_CLOSE_APPS, H_DIM, H_EDGE };
 #define HIT(kind, index) ((kind) << 8 | (index))
 #define PANEL_DISTANCE 1.0f
 #define CONFIRM_NS 4000000000ull
@@ -2833,7 +3759,7 @@ static const KeyRow KEY_ROWS[] = {
 #define LP_ROW 74
 #define LP_SHOWN 6
 #define SP_W 1180
-#define SP_H 900
+#define SP_H 1010
 
 static int shown_row(int k) { return host_render ? !(KEY_ROWS[k].where & NOT_HOST) : !(KEY_ROWS[k].where & HOST_ONLY); }
 
@@ -3250,6 +4176,16 @@ static void panel_press(void) {
         app_toast(t);
         break;
     }
+    case H_EDGE: {
+        metaspace = index == 0;
+        save_settings();
+        want_edges();
+        char t[200];
+        if (metaspace) snprintf(t, sizeof t, "Off an item's edge, the cursor goes into the space: arrange there by the mouse alone");
+        else snprintf(t, sizeof t, "The cursor stops at an item's edge: arrange with %s", kt(K_ARRANGE));
+        app_toast(t);
+        break;
+    }
     case H_CLOSE_APPS:
         close_moves_apps = index == 1;
         save_settings();
@@ -3459,6 +4395,13 @@ static void draw_settings_panel(void) {
     p_button("Closes its apps too", 28, y + 36, half, 44, HIT(H_CLOSE_APPS, 0), !close_moves_apps);
     p_button("Moves its apps to your monitor", 28 + half + 12, y + 36, half, 44, HIT(H_CLOSE_APPS, 1), close_moves_apps);
     y += 110;
+    snprintf(t, sizeof t, "<b><span foreground='#4fc3f7'>Off an item's edge</span></b>   <span foreground='#a8b0c0'>where nothing is next to it, "
+             "pushed on past it</span>");
+    p_text(t, 19, 28, y, 0);
+    p_button("Into the space: arrange by the mouse", 28, y + 36, half, 44, HIT(H_EDGE, 0), metaspace);
+    snprintf(t, sizeof t, "The cursor stops: arrange with %s", kt(K_ARRANGE));
+    p_button(t, 28 + half + 12, y + 36, half, 44, HIT(H_EDGE, 1), !metaspace);
+    y += 110;
     snprintf(t, sizeof t, "<b><span foreground='#4fc3f7'>Bright screens</span></b>   <span foreground='#a8b0c0'>dimmed as they fill with white; "
              "dark ones left alone. One display's own: %s and %s</span>", kt(K_DIMMER), kt(K_BRIGHTER));
     p_text(t, 19, 28, y, 0);
@@ -3521,6 +4464,9 @@ void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *stat
     base_tan_x = tan_x;
     started_at = now_ns();
     testing = getenv("XDESK_TEST") != NULL;
+    // The mouse while arranging moves as the cursor does on a monitor, with Hyprland's acceleration
+    // (SDL's relative mode gives the bare motion otherwise): space_rate.
+    SDL_SetHint(SDL_HINT_MOUSE_RELATIVE_SYSTEM_SCALE, "1");
     if (mirror && strcmp(mirror, "none")) snprintf(mirror_name, sizeof mirror_name, "%s", mirror);
     snprintf(layout_path, sizeof layout_path, "%s/layout", state_dir);
     snprintf(layouts_dir, sizeof layouts_dir, "%s/layouts", state_dir);
@@ -3570,6 +4516,9 @@ void app_init(SDL_Window *win, const char *mirror, float tan_x, const char *stat
     handview_init(testing ? 0 : 47996); // the hand mouse's hand, which a test leaves to the running desk
     if (hypr_init() == 0) {
         if (!testing) displays_start(); // it takes back XDESK-n outputs: a running desk's, in a test
+        // The metaspace's edge strips; without them, off an edge is into the space at once.
+        if (!testing) edges_ready = edges_start() == 0;
+        printf("edge strips: %s\n", edges_ready ? "on" : testing ? "not in a test" : "none (the compositor lacks them)");
         pthread_t t;
         pthread_create(&t, NULL, hypr_thread, NULL);
         pthread_detach(t);
@@ -3587,12 +4536,14 @@ int app_prepare(int w, int h) {
     cmd_count = 0;
     pthread_mutex_unlock(&cmd_lock);
     sync_items();
+    want_edges();
     for (int i = 0; i < n; i++) run_command(queued[i]);
     // A window just given its display: the cursor onto it, if it's in use.
     for (int i = 0; i < item_count; i++)
         if (items[i].jump_in && items[i].reachable) {
+            int only_dragged = items[i].jump_in == 2;
             items[i].jump_in = 0;
-            if (mode == USE) send_cursor(i, 0.5f, 0.5f);
+            if (mode == USE && (!only_dragged || window_dragged)) send_cursor(i, items[i].jump_u, items[i].jump_v);
         }
     follow_real_cursor();
     float before = glasses.known ? glasses.tan_x : 0;
@@ -3837,6 +4788,18 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
         if (it->dim <= 0) it->dim = target;
         else it->dim += (target - it->dim) * (1 - expf(-dt / (target < it->dim ? DIM_DOWN_S : DIM_UP_S)));
     }
+    // The metaspace's bars, faded in and out: in use, the bar of the item the cursor is on as it nears
+    // its bottom; in the space, each one near the cursor, and all of one being dragged.
+    for (int i = 0; i < item_count; i++) {
+        Item *it = &items[i];
+        float target = 0;
+        if (metaspace && !it->dormant) {
+            if (mode == USE) target = desk_item == i ? smooth(0.8f, 0.97f, desk_v) : 0;
+            else if (in_meta && drag_item == i && (drag == MOVE || drag == PRESS || drag == ORIENT)) target = 1;
+            else if (in_meta && (drag == NONE || drag == RESIZE)) target = bar_near(it);
+        }
+        it->bar_alpha += (target - it->bar_alpha) * (1 - expf(-dt / 0.08f));
+    }
 
     // Farthest first, so nearer items cover them.
     int order[MAX_ITEMS];
@@ -3846,7 +4809,14 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             int t = order[k];
             order[k] = order[k - 1], order[k - 1] = t;
         }
-    int busy = mode == ARRANGE ? (drag == MOVE || drag == RESIZE ? drag_item : menu_rows ? menu_item : hover) : -1;
+    // Outlined only where it's sized from: with a corner (or a free shape's side) under the cursor, or
+    // while it's sized. Not while moved or tilted: the gaps it snaps to stay in sight.
+    int busy = mode != ARRANGE                                                      ? -1
+               : drag == RESIZE                                                     ? drag_item
+               : drag == NONE && !menu_rows && (hover_corner >= 0 || hover_side >= 0) ? hover
+                                                                                    : -1;
+    // Named larger (arranging, out of the metaspace): the one moved, sized, tilted, its menu's, or under the cursor.
+    int named = mode == ARRANGE ? (drag == MOVE || drag == RESIZE || drag == ORIENT ? drag_item : menu_rows ? menu_item : hover) : -1;
     int cursor_on_blank = -1;
     for (int k = 0; k < item_count; k++) {
         int i = order[k];
@@ -3908,6 +4878,31 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             draw_quad(screen, q, 3, NULL, 0);
         }
     }
+    // The metaspace: the bars and dots, a push on past an edge, a new display being drawn.
+    for (int i = 0; i < item_count; i++) draw_handles(world, i);
+    if (mode == USE && metaspace && desk_item >= 0 && desk_item < item_count && !items[desk_item].dormant) {
+        const Item *it = &items[desk_item];
+        char o[32];
+        int e = 0;
+        float along = 0, push = 0;
+        if (!(edges_ready && edges_on(o, sizeof o, &e, &along, &push) && !strcmp(o, output_of(it)))) push = 0;
+        if (push <= 0 && t_now - trap_push_at < PUSH_RESET_NS) push = trap_push, e = trap_edge, along = trap_along;
+        if (push > 1) draw_push(world, it, e, along, fminf(1, push / PUSH_PIXELS));
+        // A window dragged against an edge: the glow fills as its display is about to be made.
+        if (window_dragged && drag_edge_item == desk_item && drag_edge_side >= 0) {
+            float a = drag_edge_side <= RIGHT ? desk_v : desk_u;
+            draw_push(world, it, drag_edge_side, clampf(a, 0.05f, 0.95f), fminf(1, (float)(t_now - drag_edge_since) / (float)DRAG_OUT_NS));
+        }
+    }
+    if (mode == ARRANGE && drag == DRAW) {
+        Item band;
+        char title[96];
+        float wide, tall;
+        int big = drawn(&band, &wide, &tall);
+        snprintf(title, sizeof title, "%.0f° × %.0f°", wide, tall);
+        draw_blank(world, &band, title, big ? "<span foreground='#9aa0aa'>let go for a new display here</span>"
+                                            : "<span foreground='#9aa0aa'>drag on: too small for a display</span>");
+    }
     // The open panel, over everything in the space.
     if (panel_kind && mode == ARRANGE) {
         glBindTexture(GL_TEXTURE_2D, panel_tex);
@@ -3930,7 +4925,7 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             panel_box[0] = fminf(panel_box[0], x), panel_box[1] = fminf(panel_box[1], y);
             panel_box[2] = fmaxf(panel_box[2], x), panel_box[3] = fmaxf(panel_box[3], y);
         }
-        for (int i = 0; i < item_count; i++) {
+        for (int i = 0; i < item_count && !in_meta; i++) { // the metaspace keeps to the items themselves
             Item *it = &items[i];
             if (it->dormant) continue;
             char *name = g_markup_escape_text(it->name[0] ? it->name : it->key, -1), markup[512], extra[96] = "", turned[96] = "";
@@ -3942,7 +4937,7 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             snprintf(markup, sizeof markup, "<b>%.60s</b>  %.2f m · %.0f°%s%s%s", name, it->distance, degrees_wide(it), it->curved ? " · curved" : "",
                      turned, extra);
             g_free(name);
-            const Label *l = label(markup, i == busy ? 22 : 18, 0);
+            const Label *l = label(markup, i == named ? 22 : 18, 0);
             float top[3], x, y;
             point_on(it, 0.5f, 0, top);
             for (int c = 0; c < 3; c++) top[c] -= eye[c];
@@ -3951,7 +4946,7 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
             float lx = x - (float)l->w / 2, ly = y - (float)l->h - 6;
             // Not over the open panel, which is over everything else.
             if (lx < panel_box[2] && lx + (float)l->w > panel_box[0] && ly < panel_box[3] && ly + (float)l->h > panel_box[1]) continue;
-            draw_label_px(screen, l, lx, ly, i == busy ? 1 : 0.75f);
+            draw_label_px(screen, l, lx, ly, i == named ? 1 : 0.75f);
         }
         // The menu, hung where it was opened.
         float ax, ay;
@@ -4010,7 +5005,7 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
     // Head-locked text, inside what the optics show: a picture bigger than size 1 is cut at the edges.
     float shown = glasses.known && glasses.size > 1 ? 1 / glasses.size : 1;
     float left = (float)w * (1 - shown) / 2 + 40, top = (float)h * (1 - shown) / 2 + 40, bottom = (float)h * (1 + shown) / 2 - 60;
-    if (mode == ARRANGE) {
+    if (mode == ARRANGE && !in_meta) {
         char markup[1600], state[160];
         if (host_render) snprintf(state, sizeof state, "the glasses hold the picture, %.0f° wide   space %.2gx", 2 * atanf(app_tan_x()) * DEG, space_zoom);
         else if (glasses.known)
@@ -4037,13 +5032,18 @@ void app_draw(const float *rot, int ready, int phase, int grid, int w, int h) {
 }
 
 void app_quit(void) {
-    // The windows back onto the monitors, each where it came from.
+    // The displays' windows out of sight, not onto the monitors: the next run brings them back.
+    int parked = 0;
     for (int i = 0; i < item_count; i++)
         if (has_display(&items[i]) && items[i].disp[0]) {
+            char park[24];
             if (items[i].cap) capture_stop(items[i].cap), items[i].cap = NULL;
-            displays_close(items[i].disp, items[i].present && !items[i].empty ? items[i].address : "", items[i].home_ws, 0);
+            park_of(&items[i], park, sizeof park);
+            displays_park(items[i].disp, park);
+            parked++;
         }
     displays_close_all();
+    if (parked) printf("quit: %d display%s' windows wait out of sight (special:xdesk...) for the next run\n", parked, parked == 1 ? "" : "s");
     if (dirty) save_layout();
     SDL_SetWindowRelativeMouseMode(window, false);
 }
