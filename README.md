@@ -1,60 +1,48 @@
 # XREAL Spatial Desk
 
-Put your monitors and windows **around you in the room** on XREAL One or 1S glasses,
-from Linux. Each one floats where you put it, at its own size, distance and angle, and the
-glasses' own **X1 chip holds them still** while you turn your head. No XREAL SDK, no
-phone, no cloud.
+Your Linux monitors and windows, placed around you in the room on XREAL One and 1S glasses and held still in
+space as you turn your head. No XREAL SDK, no phone, no cloud.
 
-> Unofficial and unaffiliated with XREAL. It talks to glasses you own over their USB
-> connection, using formats read from their firmware 2.1.0. Some commands can reboot the
-> glasses: read [What not to send](docs/spatial-desk.md#what-not-to-send-to-the-glasses)
-> before you experiment.
+**The first implementation of XREAL's host render outside XREAL's own SDK.** Until now only apps built on that
+SDK could draw their own scene and have the glasses' X1 chip re-aim it to the head at the last moment. This
+project drives the X1 directly from a Linux PC, with formats read from the glasses' firmware.
 
-```
- ┌───────────────────────────┐  DisplayPort: one frame, with the pose  ┌──────────────────────────┐
- │ Linux (Hyprland)          │  it was drawn from in its top two rows  │ XREAL 1S / One           │
- │ xdesk draws your monitors │ ──────────────────────────────────────▶ │ X1 chip: just before     │
- │ and windows into a frame  │  USB network: head poses, 1000 a second │ each strip lights up,    │
- │ from your head pose       │ ──────────────────────────────────────▶ │ re-aims it to where the  │
- └───────────────────────────┘ ◀────────────────────────────────────── │ head is (late warp)      │
-                                 USB network: the glasses' IMU         └──────────────────────────┘
-```
+- **Host render (late warp):** every frame carries the head pose it was drawn from, and the desk streams head
+  poses to the glasses 1000 times a second. Just before each 32-line strip of the display lights up, the X1
+  turns it to the newest pose, so screens stay put with no rendering lag and no sway.
+- **Head tracking:** the glasses' own IMU at 1000 Hz. The gyro's offset follows the factory temperature table,
+  and the magnetometer holds yaw, its offset learned from ordinary head turns.
+- **Displays:** mirror any monitor, or move any window onto a display of its own. Each sits at its own size,
+  distance and angle, flat or curved, with its own resolution, scale and brightness. Virtual monitors get a
+  desktop of their own.
+- **Arranging:** the mouse crosses from one display to the next across the gap between them. Drag to place and
+  resize, rebind every key, and save layouts that reopen their apps.
+- **Picture:** windows are resampled with bicubic filters sized to each pixel's footprint, which keeps small
+  text sharper than mipmaps. Bright screens are dimmed automatically, so white pages aren't harsh.
 
-## Status
+## Requirements
 
-| Part | State |
-|---|---|
-| Several displays held in the room by the glasses (`desk.py --lsr`) | **Works** on the XREAL 1S, firmware 2.1.0. The One runs the same firmware, untested in this mode |
-| Monitors mirrored; windows moved onto displays of their own, fullscreen there; arranged with the mouse | Works |
-| Turn, tilt and roll each display; zoom the whole space | Works |
-| Your own keys (a panel in the room), saved layouts, each window's resolution and scale | Works |
-| Empty displays (closing an app leaves its display; the next app opened there fills it), virtual monitors with a desktop of their own, a settings panel | Works. Virtual monitors are the least tested |
-| Only the displays are seen: the space behind them is black, which the glasses don't light | Works |
-| Head tracking | 3DoF from the glasses' IMU. The magnetometer holds yaw (its offset learned from ordinary head turns), and the gyro's offset follows the factory's temperature table. **Works** on the 1S |
-| The older path, xdesk warping by itself (90 or 120 Hz, no `--lsr`) | Works on the One and the 1S, with some judder. `--lsr` replaces it |
-| 6DoF from the XREAL Eye (`tools/linux/vio`, OpenVINS) and hand tracking (`tools/linux/hands`) | Experimental |
+- XREAL One or 1S on firmware 2.1.0, plugged into a USB-C port with DisplayPort. Host render is tested on the
+  1S; the One runs the same firmware.
+- Linux with Hyprland 0.56 (tested on 0.56.2). The desk binds its keys through Hyprland's Lua API
+  (`hyprctl eval`).
+- SDL3, OpenGL ES, Wayland and Pango to build, and Python 3 (standard library only) to run. On Arch:
+  ```sh
+  sudo pacman -S --needed sdl3 wayland wayland-protocols pango mesa
+  ```
 
 ## Quick start
 
-1. **You need:**
-   - XREAL One or 1S on firmware 2.1.0, plugged into a USB-C port with DisplayPort.
-   - Linux with Hyprland 0.56 (tested on 0.56.2). The desk binds its keys through Hyprland's Lua
-     API (`hyprctl eval`).
-   - SDL3, OpenGL ES, Wayland and Pango to build, and Python 3 (standard library only) to run.
-     On Arch:
-     ```sh
-     sudo pacman -S --needed sdl3 wayland wayland-protocols pango mesa
-     ```
-2. **Check the glasses answer.** They show up as a USB network device at 169.254.2.1;
+1. **Check the glasses answer.** They show up as a USB network device at 169.254.2.1;
    Linux routes there by itself:
    ```sh
    tools/linux/xreal.py state
    ```
-3. **Build:**
+2. **Build:**
    ```sh
    tools/linux/desk/build.sh
    ```
-4. **Run the desk:**
+3. **Run the desk:**
    ```sh
    tools/linux/desk/desk.py --lsr
    ```
@@ -62,7 +50,7 @@ phone, no cloud.
    glasses. **Alt+Shift+X** quits and puts everything back. If a run dies, the next one
    undoes it first. The first run puts one monitor in front of you: `--mirror DP-1` picks
    which (by its Hyprland name; the default is HDMI-A-1).
-5. **Arrange it.** Press **Alt+Q**, look where you want something, and press **M** to add
+4. **Arrange it.** Press **Alt+Q**, look where you want something, and press **M** to add
    a monitor or **W** to add the window you used last. Drag to move, drag a corner to
    resize. **Alt+Q** again to go back to using it.
 
@@ -81,7 +69,7 @@ While arranging (**Alt+Q**):
 | Do | What it does |
 |---|---|
 | Drag an item, or a corner | moves it around you, or resizes it |
-| Right click | its menu: resolution (720p to 4K, or free), scale (a slider), curve |
+| Right click | its menu: resolution (720p to 4K, or free), scale (a slider), brightness, curve |
 | Shift+wheel | brings it nearer or pushes it away |
 | ← → / ↑ ↓ / Q E | turns, tilts or rolls it (5° a press, Shift for 1°); 0 squares it to you again |
 | Wheel, middle click | zooms the whole space; back to 1x |
@@ -98,12 +86,15 @@ From any window, while the desk runs:
 | Alt+Shift+C | calibrate the gyro: glasses lying still on the desk for 4 s |
 | Alt+Shift+W | the window you used last into the space, or back onto your monitors |
 | Alt+W | close what the cursor is on: an app and its display, or a virtual monitor and its apps |
+| Alt+Shift+- / Alt+Shift+= | dims or brightens what the cursor is on, 20% to 100% |
+| Alt+Shift+F | the next window filter: sharp (the default), sharp+ (a light unsharp mask), trilinear |
 | Alt+Shift+G | an angle grid behind the displays, as a reference while placing them |
 | Alt+Shift+X | quit |
 
 **Settings (S)** sets where new things go (the cursor, or where you look), the resolution and scale
-of new displays and virtual monitors (1920×1200 at 1.5× to start), and whether closing a virtual
-monitor closes its apps or moves them to your monitor. They are kept in `~/.config/xreal-desk/settings`.
+of new displays and virtual monitors (1920×1200 at 1.5× to start), how much bright screens are dimmed,
+and whether closing a virtual monitor closes its apps or moves them to your monitor. They are kept in
+`~/.config/xreal-desk/settings`.
 
 Positions, sizes, angles and the zoom are saved in `~/.local/state/xreal-desk/layout`. The
 next run puts them back. **Layouts (L)** keep the space under a name to open again later: what's
@@ -125,10 +116,16 @@ repo does the same from Linux, without the SDK:
 - In host render, just before the glasses light each 32-line strip, the X1 takes the
   newest pose, compares it to the frame's, and **shifts that strip by the difference**.
   Rendering delay and late frames no longer move the room.
+- The record also names the plane the warp holds still. xdesk puts it 100 km ahead, as
+  XREAL's SDK does, so the warp only turns the picture. A nearer plane makes the glasses
+  shift each eye's half for that depth, and screens swayed as the head turned. The fix
+  came from [XREAL Spaces](https://github.com/conner-replogle/xreal-spaces), a macOS port
+  of this desk.
 
 The formats came from reading firmware 2.1.0's compositor and XREAL's SDK, and were proven
 with a two-display test picture (`tools/linux/lsr`) before going into the desk. The full
-story, the record's format and every command: [docs/spatial-desk.md](docs/spatial-desk.md).
+story, the record's format, every command and the ones never to send:
+[docs/spatial-desk.md](docs/spatial-desk.md).
 
 ## Layout
 
@@ -139,7 +136,8 @@ tools/linux/         xreal.py (the glasses' control channel and IMU), hostrender
 tools/linux/lsr/     the two-display test that proved the late warp's formats
 tools/linux/nraxr/   the glasses' gRPC schema, rebuilt from the firmware, and a read-only probe
 tools/linux/vio/     xvio: 6DoF from the XREAL Eye with OpenVINS (experimental)
-tools/linux/hands/   hand tracking from the Eye's camera (experimental)
+tools/linux/hands/   hand tracking from the Eye's camera, and a hand mouse drawn in the
+                     glasses, on the iGPU or the Ryzen AI NPU (experimental)
 tools/linux/omarchy/ an Omarchy bar widget: brightness, tint, shape, size, distance, recenter
 docs/                spatial-desk.md (start here), research/ (protocol and firmware notes)
 ```
